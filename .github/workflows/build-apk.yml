@@ -8,6 +8,11 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
     steps:
       - uses: actions/checkout@v4
 
@@ -24,11 +29,132 @@ jobs:
       - name: Ambil paket
         run: flutter pub get
 
-      # Build sebelumnya gagal di lintVitalRelease: detector lint
-      # crash (LintDriver.handleDetectorError) sesudah R8 lolos.
-      # Lint release dimatikan khusus di server build ini; kode di
-      # repo tidak diubah permanen. flutter analyze tetap bisa
-      # dijalankan manual buat cek kode.
+      # Paket login Google + cloud. Ditambah di server build saja,
+      # pubspec di repo tidak perlu diubah manual dari HP.
+      - name: Tambah paket Firebase (login Google + Firestore)
+        run: |
+          flutter pub add firebase_core firebase_auth google_sign_in cloud_firestore
+          flutter pub add --dev flutter_launcher_icons
+
+      # Ikon dompet hijau: upload gambarnya sebagai icon.png di root repo.
+      - name: Pasang ikon dompet hijau
+        run: |
+          if [ -f icon.png ]; then
+            python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("pubspec.yaml")
+          t = p.read_text()
+          if "flutter_launcher_icons:" not in t:
+              t += """
+          flutter_launcher_icons:
+            android: true
+            ios: false
+            image_path: "icon.png"
+            adaptive_icon_background: "#0FA47A"
+            adaptive_icon_foreground: "icon.png"
+          """
+              p.write_text(t)
+          PY
+            dart run flutter_launcher_icons
+          else
+            echo "icon.png di root repo belum ada, ikon lama dipakai"
+          fi
+
+      # Plugin google-services: wajib ada android/app/google-services.json
+      # dari Firebase Console. Tanpa file itu build tetap jalan
+      # (mode tamu), tapi login Google tidak akan berfungsi.
+      - name: Pasang plugin google-services
+        run: |
+          if [ -f android/app/google-services.json ]; then
+            python3 - <<'PY'
+          import pathlib, re
+          # settings.gradle(.kts): daftarkan plugin
+          for nama in ["android/settings.gradle.kts", "android/settings.gradle"]:
+              p = pathlib.Path(nama)
+              if p.exists():
+                  t = p.read_text()
+                  if "google-services" not in t:
+                      if nama.endswith(".kts"):
+                          baris = '    id("com.google.gms.google-services") version "4.4.2" apply false\n'
+                      else:
+                          baris = '    id "com.google.gms.google-services" version "4.4.2" apply false\n'
+                      t = re.sub(r"(plugins\s*\{)", r"\1\n" + baris, t, count=1)
+                      p.write_text(t)
+                  break
+          # app/build.gradle(.kts): terapkan plugin
+          for nama in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
+              p = pathlib.Path(nama)
+              if p.exists():
+                  t = p.read_text()
+                  if "google-services" not in t:
+                      if nama.endswith(".kts"):
+                          baris = '    id("com.google.gms.google-services")\n'
+                      else:
+                          baris = '    id "com.google.gms.google-services"\n'
+                      t = re.sub(r"(plugins\s*\{)", r"\1\n" + baris, t, count=1)
+                      p.write_text(t)
+                  break
+          print("plugin google-services terpasang")
+          PY
+          else
+            echo "PERINGATAN: android/app/google-services.json belum ada"
+          fi
+
+      # Signing stabil dari GitHub Secrets. Tanpa ini tiap build
+      # ditandatangani kunci baru: APK tidak bisa update di atas
+      # yang lama (data hilang) dan SHA-1 login Google berubah.
+      - name: Signing stabil (bila secret terisi)
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > android/upload-keystore.jks
+            cat > android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=${KEY_ALIAS:-upload}
+          storeFile=../upload-keystore.jks
+          EOF
+            python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("android/app/build.gradle.kts")
+          if p.exists():
+              t = p.read_text()
+              if "key.properties" not in t:
+                  kepala = '''
+          import java.util.Properties
+          import java.io.FileInputStream
+
+          val keystoreProperties = Properties()
+          val keystorePropertiesFile = rootProject.file("key.properties")
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+          }
+          '''
+                  t = kepala + t
+                  blok = '''
+              signingConfigs {
+                  create("release") {
+                      keyAlias = keystoreProperties["keyAlias"] as String
+                      keyPassword = keystoreProperties["keyPassword"] as String
+                      storeFile = keystoreProperties["storeFile"]?.let { file(it) }
+                      storePassword = keystoreProperties["storePassword"] as String
+                  }
+              }
+          '''
+                  t = re.sub(r"(?m)^(android\s*\{)", r"\1" + blok, t, count=1)
+                  t = t.replace(
+                      'signingConfig = signingConfigs.getByName("debug")',
+                      'signingConfig = signingConfigs.getByName("release")')
+                  p.write_text(t)
+              print("signing release dari secret aktif")
+          PY
+            echo "SHA-1 buat didaftarkan di Firebase Console:"
+            keytool -list -v -keystore android/upload-keystore.jks \
+              -alias "${KEY_ALIAS:-upload}" -storepass "$KEYSTORE_PASSWORD" \
+              | grep -E "SHA1:|SHA-1" || true
+          else
+            echo "PERINGATAN: secret KEYSTORE_BASE64 kosong, signing tidak stabil"
+          fi
+
       - name: Matikan lint release (detector crash)
         run: |
           python3 - <<'PY'
@@ -72,12 +198,6 @@ jobs:
               print(f"lint release dimatikan di {p}")
           PY
 
-      # --no-shrink: R8/minify dimatikan, jadi error Missing class
-      # ML Kit aksara non-Latin (KoreanTextRecognizerOptions dll)
-      # tidak bisa menggagalkan build lagi. Konsekuensinya APK
-      # lebih besar dari versi shrink, tapi tetap arm64 saja dan
-      # fungsi scan struk tidak berubah. File proguard-rules.pro
-      # yang sudah terpasang dibiarkan saja, tidak mengganggu.
       - name: Build APK (arm64, tanpa shrink)
         run: flutter build apk --release --no-shrink --target-platform android-arm64
 
