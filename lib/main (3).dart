@@ -1,0 +1,3169 @@
+// Green Wallet — catatan pengeluaran & pemasukan + scan struk.
+// Satu file: tempel ke lib/main.dart proyek Flutter.
+// Paket: sqflite, path_provider, intl, image_picker,
+//        google_mlkit_text_recognition,
+//        firebase_core, firebase_auth, google_sign_in,
+//        cloud_firestore
+// Login Google (Gmail) + sinkron cloud per akun (Firestore
+// users/{uid}/...). Data lokal SQLite tetap cache offline.
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
+
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:flutter/material.dart';
+import 'package:google_sign_in/google_sign_in.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:intl/intl.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:sqflite/sqflite.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    await Firebase.initializeApp();
+  } catch (_) {
+    // google-services.json belum terpasang: aplikasi tetap jalan
+    // mode tamu/offline, tombol login menampilkan pesan jelas.
+    Cloud.siap = false;
+  }
+  runApp(const GreenWalletApp());
+}
+
+const _hijau = Color(0xFF00B248);
+const _hijauGelap = Color(0xFF007A33);
+const _merah = Color(0xFFDC2626);
+
+final _rupiah = NumberFormat.currency(
+  locale: 'id_ID',
+  symbol: 'Rp ',
+  decimalDigits: 0,
+);
+String rp(int v) => _rupiah.format(v);
+
+const _namaBulan = [
+  'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+  'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember',
+];
+String labelBulan(DateTime d) => '${_namaBulan[d.month - 1]} ${d.year}';
+String labelTanggal(DateTime d) =>
+    '${d.day} ${_namaBulan[d.month - 1]} ${d.year}';
+
+const kategoriPengeluaran = [
+  'Makanan & Minuman', 'Transportasi', 'Belanja', 'Tagihan',
+  'Kesehatan', 'Hiburan', 'Pendidikan', 'Lainnya',
+];
+const sumberPemasukan = [
+  'Gaji', 'Bonus', 'Jualan', 'Transfer Masuk', 'Lainnya',
+];
+
+// ---------------------------------------------------------------- model
+class Transaksi {
+  Transaksi({
+    this.id,
+    required this.jenis, // 'pengeluaran' | 'pemasukan'
+    required this.jumlah,
+    required this.kategori,
+    required this.catatan,
+    required this.tanggal,
+    this.cloudId,
+    this.diubahPada = 0,
+    this.terhapus = false,
+  });
+
+  int? id;
+  String jenis;
+  int jumlah;
+  String kategori;
+  String catatan;
+  DateTime tanggal;
+  String? cloudId; // id dokumen Firestore, null = belum naik cloud
+  int diubahPada; // epoch ms, buat menang-kalah saat sinkron
+  bool terhapus; // soft-delete supaya hapus ikut tersinkron
+
+  bool get masuk => jenis == 'pemasukan';
+
+  Map<String, Object?> toMap() => {
+        'id': id,
+        'jenis': jenis,
+        'jumlah': jumlah,
+        'kategori': kategori,
+        'catatan': catatan,
+        'tanggal': tanggal.toIso8601String().substring(0, 10),
+        'cloud_id': cloudId,
+        'diubah_pada': diubahPada,
+        'terhapus': terhapus ? 1 : 0,
+      };
+
+  Map<String, Object?> toCloud() => {
+        'jenis': jenis,
+        'jumlah': jumlah,
+        'kategori': kategori,
+        'catatan': catatan,
+        'tanggal': tanggal.toIso8601String().substring(0, 10),
+        'diubah_pada': diubahPada,
+        'terhapus': terhapus,
+      };
+
+  factory Transaksi.fromMap(Map<String, Object?> m) => Transaksi(
+        id: m['id'] as int?,
+        jenis: m['jenis'] as String,
+        jumlah: m['jumlah'] as int,
+        kategori: m['kategori'] as String,
+        catatan: (m['catatan'] as String?) ?? '',
+        tanggal: DateTime.parse(m['tanggal'] as String),
+        cloudId: m['cloud_id'] as String?,
+        diubahPada: (m['diubah_pada'] as int?) ?? 0,
+        terhapus: ((m['terhapus'] as int?) ?? 0) == 1,
+      );
+
+  factory Transaksi.fromCloud(String id, Map<String, dynamic> m) =>
+      Transaksi(
+        jenis: m['jenis'] as String,
+        jumlah: (m['jumlah'] as num).toInt(),
+        kategori: m['kategori'] as String,
+        catatan: (m['catatan'] as String?) ?? '',
+        tanggal: DateTime.parse(m['tanggal'] as String),
+        cloudId: id,
+        diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
+        terhapus: m['terhapus'] == true,
+      );
+}
+
+// ---------------------------------------------------------------- database
+class Db {
+  static Database? _db;
+
+  static Future<Database> get db async {
+    if (_db != null) return _db!;
+    final dir = await getApplicationDocumentsDirectory();
+    _db = await openDatabase(
+      '${dir.path}/green_wallet.db',
+      version: 3,
+      onCreate: (db, v) async {
+        await db.execute('''
+        CREATE TABLE transaksi(
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          jenis TEXT NOT NULL,
+          jumlah INTEGER NOT NULL,
+          kategori TEXT NOT NULL,
+          catatan TEXT NOT NULL DEFAULT '',
+          tanggal TEXT NOT NULL,
+          cloud_id TEXT,
+          diubah_pada INTEGER NOT NULL DEFAULT 0,
+          terhapus INTEGER NOT NULL DEFAULT 0
+        )''');
+        await db.execute(
+            'CREATE TABLE pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
+      },
+      onUpgrade: (db, lama, baru) async {
+        await db.execute(
+            'CREATE TABLE IF NOT EXISTS pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
+        if (lama < 3) {
+          await db.execute(
+              'ALTER TABLE transaksi ADD COLUMN cloud_id TEXT');
+          await db.execute(
+              'ALTER TABLE transaksi ADD COLUMN diubah_pada INTEGER NOT NULL DEFAULT 0');
+          await db.execute(
+              'ALTER TABLE transaksi ADD COLUMN terhapus INTEGER NOT NULL DEFAULT 0');
+        }
+      },
+    );
+    return _db!;
+  }
+
+  static Future<List<Transaksi>> sebulan(DateTime bulan) async {
+    final d = await db;
+    final awal = DateTime(bulan.year, bulan.month, 1);
+    final akhir = DateTime(bulan.year, bulan.month + 1, 1);
+    final rows = await d.query(
+      'transaksi',
+      where: 'terhapus = 0 AND tanggal >= ? AND tanggal < ?',
+      whereArgs: [
+        awal.toIso8601String().substring(0, 10),
+        akhir.toIso8601String().substring(0, 10),
+      ],
+      orderBy: 'tanggal DESC, id DESC',
+    );
+    return rows.map(Transaksi.fromMap).toList();
+  }
+
+  static Future<void> simpan(Transaksi t) async {
+    t.diubahPada = DateTime.now().millisecondsSinceEpoch;
+    final d = await db;
+    if (t.id == null) {
+      t.id = await d.insert('transaksi', t.toMap());
+    } else {
+      await d.update('transaksi', t.toMap(),
+          where: 'id = ?', whereArgs: [t.id]);
+    }
+    unawaited(Cloud.sinkronkan());
+  }
+
+  static Future<void> hapus(int id) async {
+    final d = await db;
+    await d.update(
+        'transaksi',
+        {
+          'terhapus': 1,
+          'diubah_pada': DateTime.now().millisecondsSinceEpoch,
+        },
+        where: 'id = ?',
+        whereArgs: [id]);
+    unawaited(Cloud.sinkronkan());
+  }
+
+  /// Semua baris termasuk yang terhapus (buat sinkron cloud).
+  static Future<List<Transaksi>> semuaMentah() async {
+    final d = await db;
+    final rows = await d.query('transaksi');
+    return rows.map(Transaksi.fromMap).toList();
+  }
+
+  static Future<void> timpaDariCloud(Transaksi t) async {
+    final d = await db;
+    if (t.id == null) {
+      t.id = await d.insert('transaksi', t.toMap());
+    } else {
+      await d.update('transaksi', t.toMap(),
+          where: 'id = ?', whereArgs: [t.id]);
+    }
+  }
+
+  static Future<void> kosongkan() async {
+    final d = await db;
+    await d.delete('transaksi');
+  }
+
+  static Future<List<Transaksi>> semua() async {
+    final d = await db;
+    final rows = await d.query('transaksi',
+        where: 'terhapus = 0', orderBy: 'tanggal DESC, id DESC');
+    return rows.map(Transaksi.fromMap).toList();
+  }
+
+  static Future<String?> ambilPengaturan(String kunci) async {
+    final d = await db;
+    final rows = await d.query('pengaturan',
+        where: 'kunci = ?', whereArgs: [kunci], limit: 1);
+    if (rows.isEmpty) return null;
+    return rows.first['nilai'] as String?;
+  }
+
+  static Future<void> simpanPengaturan(String kunci, String nilai,
+      {bool keCloud = true}) async {
+    final d = await db;
+    await d.insert('pengaturan', {'kunci': kunci, 'nilai': nilai},
+        conflictAlgorithm: ConflictAlgorithm.replace);
+    if (keCloud &&
+        const {'anggaran', 'notifikasi', 'mode_gelap'}.contains(kunci)) {
+      unawaited(Cloud.sinkronkan());
+    }
+  }
+}
+
+
+// ---------------------------------------------------------------- cloud
+/// Login Google + sinkron Firestore per akun.
+/// Jalur data: users/{uid}/transaksi/{cloudId} dan
+/// users/{uid}/pengaturan/utama. Aturan Firestore wajib
+/// membatasi tiap pengguna hanya ke users/{uid} miliknya.
+class Cloud {
+  static bool siap = true; // false bila Firebase belum terpasang
+  static bool _jalan = false;
+  static String status = 'Belum login';
+  static final _google = GoogleSignIn();
+
+  static User? get pengguna =>
+      siap ? FirebaseAuth.instance.currentUser : null;
+
+  static Future<User?> masukGoogle() async {
+    if (!siap) {
+      throw StateError(
+          'Firebase belum terpasang (google-services.json belum ada).');
+    }
+    final akun = await _google.signIn();
+    if (akun == null) return null; // pengguna membatalkan
+    final auth = await akun.authentication;
+    final kredensial = GoogleAuthProvider.credential(
+      accessToken: auth.accessToken,
+      idToken: auth.idToken,
+    );
+    final hasil =
+        await FirebaseAuth.instance.signInWithCredential(kredensial);
+    await _siapkanAkun(hasil.user!);
+    return hasil.user;
+  }
+
+  static Future<void> keluar() async {
+    if (!siap) return;
+    await _google.signOut();
+    await FirebaseAuth.instance.signOut();
+    status = 'Belum login';
+  }
+
+  /// Data lokal lama (sebelum ada login) diklaim akun pertama
+  /// yang login. Bila HP dipakai akun lain, data lokal akun
+  /// sebelumnya dikosongkan dulu supaya tidak bocor/tercampur,
+  /// lalu data akun baru ditarik dari cloud.
+  static Future<void> _siapkanAkun(User u) async {
+    final pemilik = await Db.ambilPengaturan('pemilik_uid');
+    if (pemilik != null && pemilik != u.uid) {
+      await Db.kosongkan();
+    }
+    await Db.simpanPengaturan('pemilik_uid', u.uid, keCloud: false);
+    await sinkronkan();
+  }
+
+  static Future<void> sinkronkan() async {
+    final u = pengguna;
+    if (!siap || u == null || _jalan) return;
+    _jalan = true;
+    try {
+      final fs = FirebaseFirestore.instance;
+      final koleksi =
+          fs.collection('users').doc(u.uid).collection('transaksi');
+      final lokal = await Db.semuaMentah();
+      final perCloudId = {
+        for (final t in lokal)
+          if (t.cloudId != null) t.cloudId!: t
+      };
+
+      // 1) Tarik dari cloud, yang lebih baru menang.
+      final snap = await koleksi.get();
+      for (final dok in snap.docs) {
+        final jauh = Transaksi.fromCloud(dok.id, dok.data());
+        final dekat = perCloudId[dok.id];
+        if (dekat == null) {
+          await Db.timpaDariCloud(jauh);
+          perCloudId[dok.id] = jauh;
+        } else if (jauh.diubahPada > dekat.diubahPada) {
+          jauh.id = dekat.id;
+          await Db.timpaDariCloud(jauh);
+          perCloudId[dok.id] = jauh;
+        }
+      }
+
+      // 2) Dorong lokal yang belum ada / lebih baru ke cloud.
+      final batch = fs.batch();
+      var ada = false;
+      for (final t in await Db.semuaMentah()) {
+        if (t.cloudId == null) {
+          final ref = koleksi.doc();
+          t.cloudId = ref.id;
+          if (t.diubahPada == 0) {
+            t.diubahPada = DateTime.now().millisecondsSinceEpoch;
+          }
+          await Db.timpaDariCloud(t);
+          batch.set(ref, t.toCloud());
+          ada = true;
+        }
+      }
+      // Baris lokal yang lebih baru dari cloud.
+      final snapUlang = {for (final d in snap.docs) d.id: d.data()};
+      for (final t in await Db.semuaMentah()) {
+        final jauh = snapUlang[t.cloudId];
+        if (jauh != null &&
+            t.diubahPada >
+                ((jauh['diubah_pada'] as num?)?.toInt() ?? 0)) {
+          batch.set(koleksi.doc(t.cloudId), t.toCloud());
+          ada = true;
+        }
+      }
+      if (ada) await batch.commit();
+
+      // 3) Pengaturan (anggaran/notifikasi/mode gelap).
+      final refSet = fs
+          .collection('users')
+          .doc(u.uid)
+          .collection('pengaturan')
+          .doc('utama');
+      final setSnap = await refSet.get();
+      final capLokal =
+          int.tryParse(await Db.ambilPengaturan('pengaturan_cap') ??
+                  '') ??
+              0;
+      final capJauh =
+          (setSnap.data()?['diubah_pada'] as num?)?.toInt() ?? 0;
+      if (setSnap.exists && capJauh > capLokal) {
+        final m = setSnap.data()!;
+        for (final k in ['anggaran', 'notifikasi', 'mode_gelap']) {
+          if (m[k] != null) {
+            await Db.simpanPengaturan(k, '${m[k]}', keCloud: false);
+          }
+        }
+        await Db.simpanPengaturan('pengaturan_cap', '$capJauh',
+            keCloud: false);
+      } else {
+        final cap = DateTime.now().millisecondsSinceEpoch;
+        await refSet.set({
+          'anggaran': await Db.ambilPengaturan('anggaran') ?? '0',
+          'notifikasi':
+              await Db.ambilPengaturan('notifikasi') ?? '1',
+          'mode_gelap':
+              await Db.ambilPengaturan('mode_gelap') ?? '0',
+          'diubah_pada': cap,
+        });
+        await Db.simpanPengaturan('pengaturan_cap', '$cap',
+            keCloud: false);
+      }
+      status = 'Tersinkron ${labelTanggal(DateTime.now())}';
+    } catch (e) {
+      status = 'Sinkron gagal, data lokal aman: $e';
+    } finally {
+      _jalan = false;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- parser struk
+/// Ambil TOTAL paling bawah struk (sesudah subtotal/diskon), bukan
+/// subtotal, harga item, nomor rekening, atau tulisan pinggir kertas.
+/// Hasil hanya usulan — pengguna konfirmasi di formulir sebelum simpan.
+class HasilScan {
+  int total = 0;
+  DateTime? tanggal;
+  String toko = '';
+  String? kategori;
+}
+
+class StrukParser {
+  static final _angka = RegExp(
+    r'(rp\.?|idr)?\s*(\d{1,3}(?:\s*[.,]\s*\d{3})+(?:[.,]\d{2})?'
+    r'|\d{1,3}[.,]\d{1,2}(?!\d)'
+    r'|\d{1,3}(?:\s\d{3})+(?!\d)|\d+)(?:\s*,-)?',
+    caseSensitive: false,
+  );
+
+  static final _samarkan = <RegExp>[
+    RegExp(r'\b\d{2}\.\d{3}\.\d{3}\.\d-\d{3}\.\d{3}\b'), // NPWP
+    RegExp(r'(?:\+?62|0)8\d[\d\s\-]{7,}\d'), // telepon/HP
+    RegExp(r'\b20\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2}\b'), // tanggal ISO
+    RegExp(r'\b\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}\b'), // tanggal
+    RegExp(r'\b\d{1,2}[:.]\d{2}(?:[:.]\d{2})?\b'), // jam
+    RegExp(r'\b\d(?:[ \-]\d){9,}\b'), // kartu/rekening berkelompok
+    RegExp(r'\b\d{10,}\b'), // rekening/ID polos
+    RegExp(r'\b\d{4,}exp\d+\b', caseSensitive: false), // pinggir BCA
+    RegExp(r'\bexp\d+\b', caseSensitive: false),
+    RegExp(r'\bccc[.\d/]*\b', caseSensitive: false),
+    RegExp(r'\bsinv[-\d]*\b', caseSensitive: false),
+    RegExp(r'\b0{3,}\d+\b'), // order ID 00041969
+  ];
+
+  static const _abaikan = [
+    'rekening', 'no rek', 'norek', 'account', 'kartu', 'card',
+    'telepon', 'telp', 'phone', 'whatsapp', 'npwp', 'member',
+    'poin', 'point', 'saldo', 'balance', 'limit', 'kembali',
+    'kembalian', 'change', 'tunai', 'cash', 'diskon', 'discount',
+    'hemat', 'potongan', 'voucher', 'promo', 'pajak', 'ppn',
+    'biaya admin', 'admin fee', 'antrian', 'meja', 'kasir',
+    'terminal', 'trace', 'referensi', 'no transaksi', 'no struk',
+    'invoice', 'inv id', 'sinv', 'order id', 'barcode', 'tanggal',
+    'date', 'time', 'sales', 'waktu', 'tgl', 'alamat', 'jalan',
+    'customer', 'pelanggan', 'persen',
+  ];
+
+  static const _labelKuat = [
+    'grandtotal', 'totalbayar', 'totalpembayaran', 'totalbelanja',
+    'totaltagihan', 'totaltransaksi', 'totalharga', 'hargatotal',
+    'jumlahbayar', 'jumlahpembayaran', 'totaltransfer',
+    'jumlahtagihan', 'amountdue', 'balancedue', 'totaldue',
+    'harusdibayar', 'yangharusdibayar', 'totalyangdibayar',
+  ];
+
+  static const _totalBukanBayar = [
+    'totalpoin', 'totalpoint', 'totaldiskon', 'totalhemat',
+    'totalitem', 'totalqty', 'totalpcs', 'totalkembali',
+    'totaltunai', 'totalpotongan', 'totalvoucher', 'totalbarang',
+  ];
+
+  static String _normal(String s) => s
+      .toLowerCase()
+      .replaceAll('t0tal', 'total')
+      .replaceAll('tota1', 'total')
+      .replaceAll('totai', 'total')
+      .replaceAll('jum1ah', 'jumlah')
+      .replaceAll('nomina1', 'nominal');
+
+  static String _rapat(String s) => s.replaceAll(RegExp(r'[^a-z]'), '');
+
+  static bool _noisePinggir(String low) {
+    if (low.contains('total') || low.contains('idr')) return false;
+    final r = _rapat(low);
+    if (r == 'bca' || r.isEmpty) return true;
+    if (RegExp(r'\d{4,}exp\d+').hasMatch(low)) return true;
+    if (RegExp(r'\bexp\d+\b').hasMatch(low) && r.length <= 12) return true;
+    if (RegExp(r'\bccc[.\d/]*\b').hasMatch(low) && r.length <= 12) {
+      return true;
+    }
+    return false;
+  }
+
+  static bool _diabaikan(String low) =>
+      _abaikan.any((k) => low.contains(k));
+
+  static int _skorLabel(String low) {
+    final r = _rapat(low);
+    if (_labelKuat.any((k) => r.contains(k))) return 100;
+    if (r.contains('nominaltransfer') || r.contains('jumlahtransfer')) {
+      return 90;
+    }
+    // Baris gabungan "Sub Total ... Discount ... Total ...": buang
+    // subtotal & total-bukan-bayar; sisa "total" = total final.
+    var sisa = r.replaceAll('subtotal', '');
+    for (final k in _totalBukanBayar) {
+      sisa = sisa.replaceAll(k, '');
+    }
+    if (sisa.contains('total')) return 95;
+    if (r.contains('subtotal')) return 50;
+    if (low.contains('tagihan')) return 85;
+    if (low.contains('nominal')) return 85;
+    if (low.contains('jumlah') &&
+        !low.contains('item') &&
+        !low.contains('barang')) {
+      return 50;
+    }
+    return 0;
+  }
+
+  static int _nilai(String s, bool konteksUang) {
+    var t = s.replaceAll(RegExp(r'[^0-9.,]'), '');
+    // IDR 239,400 terpotong jadi 239,40 / 239,4 / 399,00: ini koma
+    // ribuan, bukan sen — lengkapi jadi 239400 / 399000.
+    final potong = RegExp(r'^(\d{1,3})[.,](\d{1,2})$').firstMatch(t);
+    if (potong != null && konteksUang) {
+      final grup = '${potong.group(2)}00'.substring(0, 3);
+      t = '${potong.group(1)}$grup';
+    } else if (RegExp(r'[.,]\d{2}$').hasMatch(t) &&
+        RegExp(r'[.,]').allMatches(t).length >= 2) {
+      t = t.substring(0, t.length - 3); // sen: 1.234.567,00
+    } else if (RegExp(r'^\d+[.,]\d{2}$').hasMatch(t)) {
+      t = t.substring(0, t.length - 3); // desimal polos: 10,00 L
+    }
+    t = t.replaceAll('.', '').replaceAll(',', '');
+    if (t.isEmpty || t.length > 12) return 0;
+    return int.tryParse(t) ?? 0;
+  }
+
+  /// Angka uang di satu baris: (nilai, posisi).
+  static List<(int, int)> _angkaDiBaris(String baris, bool konteksTotal) {
+    var s = baris
+        .replaceAll(RegExp(r'\b1dr\b', caseSensitive: false), 'IDR')
+        .replaceAll(RegExp(r'\bid\s+r\b', caseSensitive: false), 'IDR');
+    // OCR membaca 0 sebagai O di tengah angka: 239,4OO.
+    for (var k = 0; k < 3; k++) {
+      s = s
+          .replaceAllMapped(
+            RegExp(r'(\d)[Oo](\d)'),
+            (m) => '${m.group(1)}0${m.group(2)}',
+          )
+          .replaceAllMapped(
+            RegExp(r'([.,])[Oo](\d)'),
+            (m) => '${m.group(1)}0${m.group(2)}',
+          )
+          .replaceAllMapped(
+            RegExp(r'(\d)[Oo](?=$|\s)'),
+            (m) => '${m.group(1)}0',
+          );
+    }
+    for (final p in _samarkan) {
+      s = s.replaceAll(p, ' ');
+    }
+    final out = <(int, int)>[];
+    for (final m in _angka.allMatches(s)) {
+      final adaRp = m.group(1) != null;
+      final mentah = m.group(2)!;
+      final berformat = mentah.contains('.') || mentah.contains(',');
+      final digit = mentah.replaceAll(RegExp(r'[^0-9]'), '');
+      final v = _nilai(mentah, adaRp || konteksTotal);
+      if (v < 100 || v > 999999999) continue;
+      // Angka polos panjang tanpa Rp = rekening/telepon/ID.
+      if (!adaRp && !berformat && digit.length >= 8 && !konteksTotal) {
+        continue;
+      }
+      if (!adaRp && !berformat && digit.length >= 10) continue;
+      // Tahun polos bukan harga.
+      if (!adaRp &&
+          !berformat &&
+          digit.length == 4 &&
+          v >= 2000 &&
+          v <= 2099 &&
+          !konteksTotal) {
+        continue;
+      }
+      out.add((v, m.start));
+    }
+    return out;
+  }
+
+  /// Angka pertama sesudah label Total TERAKHIR yang bukan
+  /// subtotal/diskon/poin — untuk baris gabungan satu baris.
+  static int _pilihDiBarisTotal(String low, List<(int, int)> angka) {
+    var posKata = -1;
+    var dari = 0;
+    while (true) {
+      final i = low.indexOf('total', dari);
+      if (i < 0) break;
+      dari = i + 5;
+      final sebelum =
+          low.substring(i - 4 < 0 ? 0 : i - 4, i).replaceAll(
+                RegExp(r'[^a-z]'),
+                '',
+              );
+      if (sebelum.endsWith('sub')) continue;
+      final sesudah = _rapat(low.substring(i));
+      if (_totalBukanBayar.any((k) => sesudah.startsWith(k))) continue;
+      posKata = i;
+    }
+    if (posKata < 0) {
+      for (final k in ['jumlah', 'nominal', 'tagihan', 'grand']) {
+        final i = low.indexOf(k);
+        if (i >= 0 && (posKata < 0 || i < posKata)) posKata = i;
+      }
+    }
+    if (posKata >= 0) {
+      for (final a in angka) {
+        if (a.$2 > posKata) return a.$1;
+      }
+    }
+    return angka.last.$1;
+  }
+
+  static bool _labelSaja(String low, String asli) {
+    if (_angkaDiBaris(asli, true).isNotEmpty) return false;
+    if (_skorLabel(low) > 0) return true;
+    return low.contains('discount') ||
+        low.contains('diskon') ||
+        low.contains('tunai') ||
+        low.contains('kembali') ||
+        low.contains('cash') ||
+        low.contains('change') ||
+        low.contains('ppn') ||
+        low.contains('pajak');
+  }
+
+  static int _angkaSaja(String asli) {
+    final sisa = asli
+        .replaceAll(RegExp(r'rp\.?|idr', caseSensitive: false), '')
+        .replaceAll(RegExp(r'[0-9.,\s\-]'), '');
+    if (sisa.isNotEmpty) return 0;
+    final a = _angkaDiBaris(asli, true);
+    return a.isEmpty ? 0 : a.last.$1;
+  }
+
+  /// Label tanpa angka: OCR membaca kolom label & kolom angka
+  /// terpisah (Sub Total/Discount/Total lalu 404.000/164.600/
+  /// 239.400) — selaraskan menurut urutan, Total dapat yang bawah.
+  static int _nominalLabelTanpaAngka(List<String> baris, int i) {
+    var awal = i, akhir = i, indeks = 0, jumlahLabel = 1;
+    for (var j = i - 1, langkah = 0; j >= 0 && langkah < 8; j--, langkah++) {
+      final lowJ = _normal(baris[j]);
+      if (_noisePinggir(lowJ)) continue;
+      if (!_labelSaja(lowJ, baris[j])) break;
+      awal = j;
+      indeks++;
+      jumlahLabel++;
+    }
+    for (var j = i + 1, langkah = 0;
+        j < baris.length && langkah < 8;
+        j++, langkah++) {
+      final lowJ = _normal(baris[j]);
+      if (_noisePinggir(lowJ)) continue;
+      if (!_labelSaja(lowJ, baris[j])) break;
+      akhir = j;
+      jumlahLabel++;
+    }
+    final angkaRun = <int>[];
+    for (var j = akhir + 1, langkah = 0;
+        j < baris.length && langkah < 10;
+        j++, langkah++) {
+      final lowJ = _normal(baris[j]);
+      if (_noisePinggir(lowJ)) continue;
+      final a = _angkaSaja(baris[j]);
+      if (a == 0) break;
+      angkaRun.add(a);
+    }
+    if (jumlahLabel > 1 && angkaRun.length >= jumlahLabel) {
+      return angkaRun[indeks];
+    }
+    if (jumlahLabel == 1 && angkaRun.isNotEmpty) return angkaRun.first;
+    if (angkaRun.isNotEmpty && indeks == jumlahLabel - 1) {
+      return angkaRun.last;
+    }
+    for (var j = i + 1, langkah = 0;
+        j < baris.length && langkah < 4;
+        j++, langkah++) {
+      final lowJ = _normal(baris[j]);
+      if (_noisePinggir(lowJ)) continue;
+      if (_skorLabel(lowJ) > 0 || _diabaikan(lowJ)) continue;
+      final aj = _angkaDiBaris(baris[j], true);
+      if (aj.isNotEmpty) return aj.last.$1;
+    }
+    if (i > 0) {
+      final sebelum = _angkaSaja(baris[i - 1]);
+      if (sebelum > 0) return sebelum;
+    }
+    return 0;
+  }
+
+  static int _tebakTotal(List<String> baris) {
+    var terbaik = 0;
+    var skorTerbaik = 0;
+    var adaLabelSebelumnya = false;
+    for (var i = 0; i < baris.length; i++) {
+      final low = _normal(baris[i]);
+      if (_noisePinggir(low)) continue;
+      final skor = _skorLabel(low);
+      if (low.contains('discount') || low.contains('diskon')) {
+        adaLabelSebelumnya = true;
+      }
+      if (skor == 0) continue;
+      if (skor < 95 && _diabaikan(low)) continue;
+      // "Total" polos sesudah subtotal/diskon = total final paling
+      // bawah, menang atas label total yang lebih awal.
+      final skorEfektif = (skor == 95 && adaLabelSebelumnya) ? 102 : skor;
+      adaLabelSebelumnya = true;
+      final angka = _angkaDiBaris(baris[i], true);
+      final v = angka.isNotEmpty
+          ? _pilihDiBarisTotal(low, angka)
+          : _nominalLabelTanpaAngka(baris, i);
+      // Skor sama: yang terakhir yang final (sesudah diskon).
+      if (v > 0 && skorEfektif >= skorTerbaik) {
+        skorTerbaik = skorEfektif;
+        terbaik = v;
+      }
+    }
+    if (terbaik > 0) return terbaik;
+    // Tanpa label total: angka uang terbesar yang masuk akal;
+    // di bawah Rp1.000 hampir pasti potongan angka, kosongkan.
+    var terbesar = 0;
+    for (final b in baris) {
+      final low = _normal(b);
+      if (_noisePinggir(low) || _diabaikan(low)) continue;
+      if (low.contains('bayar') || low.contains('dibayar')) continue;
+      for (final a in _angkaDiBaris(b, false)) {
+        if (a.$1 > terbesar && a.$1 <= 50000000) terbesar = a.$1;
+      }
+    }
+    return terbesar >= 1000 ? terbesar : 0;
+  }
+
+  static DateTime? _tebakTanggal(String teks) {
+    DateTime? buat(int y, int mo, int d) {
+      if (y < 2020 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) {
+        return null;
+      }
+      return DateTime(y, mo, d);
+    }
+
+    final iso =
+        RegExp(r'\b(20\d{2})[/\-.](\d{1,2})[/\-.](\d{1,2})\b')
+            .firstMatch(teks);
+    if (iso != null) {
+      final f = buat(int.parse(iso.group(1)!), int.parse(iso.group(2)!),
+          int.parse(iso.group(3)!));
+      if (f != null) return f;
+    }
+    final nama = RegExp(
+      r'\b(\d{1,2})\s+(januari|februari|maret|april|mei|juni|juli|'
+      r'agustus|september|oktober|november|desember|jan|feb|mar|apr|'
+      r'jun|jul|agu|ags|sep|okt|nov|des)\.?\s+(20\d{2})\b',
+      caseSensitive: false,
+    ).firstMatch(teks);
+    if (nama != null) {
+      const bulan = [
+        'jan', 'feb', 'mar', 'apr', 'mei', 'jun',
+        'jul', 'agu', 'sep', 'okt', 'nov', 'des',
+      ];
+      final n = nama.group(2)!.toLowerCase();
+      var mo = 0;
+      for (var i = 0; i < bulan.length; i++) {
+        if (n.startsWith(bulan[i])) mo = i + 1;
+      }
+      if (n.startsWith('ags')) mo = 8;
+      final f =
+          buat(int.parse(nama.group(3)!), mo, int.parse(nama.group(1)!));
+      if (f != null) return f;
+    }
+    for (final m in RegExp(r'\b(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})\b')
+        .allMatches(teks)) {
+      final d = int.parse(m.group(1)!);
+      final mo = int.parse(m.group(2)!);
+      var y = int.parse(m.group(3)!);
+      if (y < 100) y += 2000;
+      final f = buat(y, mo, d) ?? buat(y, d, mo);
+      if (f != null) return f;
+    }
+    return null;
+  }
+
+  static String? _tebakKategori(String low) {
+    bool ada(List<String> kata) => kata.any((k) => low.contains(k));
+    if (ada(['bensin', 'pertalite', 'pertamax', 'solar', 'spbu',
+        'pertamina'])) {
+      return 'beli bensin';
+    }
+    if (ada(['parkir', 'parking'])) return 'bayar parkir';
+    if (ada(['indomaret', 'alfamart', 'alfamidi', 'supermarket',
+        'shopee', 'tokopedia', 'lazada', 'miniso', 'ace hardware',
+        'casebang', 'case bang', 'imagisnap'])) {
+      return 'Belanja';
+    }
+    if (ada(['kopi', 'coffee', 'resto', 'restaurant', 'warung',
+        'makan', 'nasi', 'ayam', 'bakso', 'mie', 'roti', 'bakery',
+        'cafe', 'kafe', 'mcdonald', 'kfc', 'pizza', 'burger',
+        'sushi', 'teh', 'jus'])) {
+      return 'Makan & Minum';
+    }
+    if (ada(['mart', 'toko', 'belanja'])) return 'Belanja';
+    return null;
+  }
+
+  static String _tebakToko(List<String> baris) {
+    for (final b in baris) {
+      final low = _normal(b);
+      if (_noisePinggir(low)) continue;
+      if (low.contains('struk') ||
+          low.contains('receipt') ||
+          low.contains('kasir') ||
+          low.contains('telp') ||
+          low.contains('telepon') ||
+          low.contains('bukti') ||
+          low.contains('alamat') ||
+          low.contains('order id') ||
+          low.contains('inv id') ||
+          low.contains('sales') ||
+          low.contains('customer') ||
+          low.contains('date') ||
+          low.contains('time') ||
+          low.contains('idr') ||
+          low.contains('item qty') ||
+          low.contains('sub total') ||
+          low.contains('discount')) {
+        continue;
+      }
+      if (b.replaceAll(RegExp(r'[^A-Za-z]'), '').length < 3) continue;
+      return b.length > 40 ? b.substring(0, 40).trim() : b;
+    }
+    return '';
+  }
+
+  static HasilScan parse(String teks) {
+    final h = HasilScan();
+    final baris = teks
+        .split(RegExp(r'\r?\n'))
+        .map((b) => b.trim())
+        .where((b) => b.isNotEmpty)
+        .toList();
+    if (baris.isEmpty) return h;
+    h.toko = _tebakToko(baris);
+    h.total = _tebakTotal(baris);
+    h.tanggal = _tebakTanggal(teks);
+    h.kategori = _tebakKategori(teks.toLowerCase());
+    return h;
+  }
+}
+
+// ---------------------------------------------------------------- aplikasi
+// Tampilan sesuai konsep Green Wallet: splash hijau, beranda, riwayat,
+// diagram, pengaturan, tambah transaksi + scan struk. Animasi halus di
+// splash, transisi halaman/tab, angka hitung naik, dan grafik.
+const _oranye = Color(0xFFFF9800);
+const _gradienHijau = LinearGradient(
+  begin: Alignment.topLeft,
+  end: Alignment.bottomRight,
+  colors: [Color(0xFF00D65A), Color(0xFF00A63F), Color(0xFF00802E)],
+);
+
+const _ikonKategori = <String, IconData>{
+  'Makanan & Minuman': Icons.restaurant,
+  'Makan & Minum': Icons.restaurant,
+  'Transportasi': Icons.directions_car,
+  'beli bensin': Icons.local_gas_station,
+  'bayar parkir': Icons.local_parking,
+  'Belanja': Icons.shopping_bag,
+  'Tagihan': Icons.bolt,
+  'Kesehatan': Icons.medical_services,
+  'Hiburan': Icons.sports_esports,
+  'Pendidikan': Icons.school,
+  'Gaji': Icons.work,
+  'Bonus': Icons.star,
+  'Jualan': Icons.storefront,
+  'Transfer Masuk': Icons.swap_horiz,
+  'Transfer': Icons.swap_horiz,
+  'Lainnya': Icons.more_horiz,
+};
+
+const _warnaKategori = <String, Color>{
+  'Makanan & Minuman': Color(0xFFFF9800),
+  'Makan & Minum': Color(0xFFFF9800),
+  'Transportasi': Color(0xFF42A5F5),
+  'beli bensin': Color(0xFF42A5F5),
+  'bayar parkir': Color(0xFF42A5F5),
+  'Belanja': Color(0xFFEC6A7A),
+  'Tagihan': Color(0xFFFFC107),
+  'Kesehatan': Color(0xFF26C281),
+  'Hiburan': Color(0xFF9B7EDE),
+  'Pendidikan': Color(0xFF5B8DEF),
+  'Gaji': Color(0xFF42A5F5),
+  'Bonus': Color(0xFFFFC107),
+  'Jualan': Color(0xFF26C281),
+  'Transfer Masuk': Color(0xFF5B8DEF),
+  'Transfer': Color(0xFF5B8DEF),
+  'Lainnya': Color(0xFF9AA5A1),
+};
+
+IconData ikonKategori(String k) => _ikonKategori[k] ?? Icons.receipt_long;
+Color warnaKategori(String k) => _warnaKategori[k] ?? const Color(0xFF9AA5A1);
+
+String namaKategoriBaru(String? k) {
+  switch (k) {
+    case 'Makan & Minum':
+      return 'Makanan & Minuman';
+    case 'beli bensin':
+    case 'bayar parkir':
+      return 'Transportasi';
+    default:
+      return (k != null && kategoriPengeluaran.contains(k)) ? k : 'Lainnya';
+  }
+}
+
+/// Angka rupiah yang menghitung naik/turun halus saat nilai berubah.
+class AngkaAnimasi extends StatelessWidget {
+  const AngkaAnimasi(this.nilai, {super.key, this.gaya, this.awalan = ''});
+  final int nilai;
+  final TextStyle? gaya;
+  final String awalan;
+
+  @override
+  Widget build(BuildContext context) {
+    return TweenAnimationBuilder<double>(
+      tween: Tween(begin: 0, end: nilai.toDouble()),
+      duration: const Duration(milliseconds: 800),
+      curve: Curves.easeOutCubic,
+      builder: (_, v, __) => Text('$awalan${rp(v.round())}', style: gaya),
+    );
+  }
+}
+
+/// Item yang muncul halus berurutan (fade + geser naik).
+class Muncul extends StatefulWidget {
+  const Muncul({super.key, required this.indeks, required this.child});
+  final int indeks;
+  final Widget child;
+  @override
+  State<Muncul> createState() => _MunculState();
+}
+
+class _MunculState extends State<Muncul>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 450));
+  late final Animation<double> _a =
+      CurvedAnimation(parent: _c, curve: Curves.easeOutCubic);
+
+  @override
+  void initState() {
+    super.initState();
+    Future.delayed(Duration(milliseconds: 60 * widget.indeks), () {
+      if (mounted) _c.forward();
+    });
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FadeTransition(
+      opacity: _a,
+      child: SlideTransition(
+        position: Tween(begin: const Offset(0, 0.08), end: Offset.zero)
+            .animate(_a),
+        child: widget.child,
+      ),
+    );
+  }
+}
+
+/// Rute halaman fade + geser naik halus.
+Route<T> ruteHalus<T>(Widget halaman) {
+  return PageRouteBuilder<T>(
+    transitionDuration: const Duration(milliseconds: 350),
+    reverseTransitionDuration: const Duration(milliseconds: 250),
+    pageBuilder: (_, __, ___) => halaman,
+    transitionsBuilder: (_, anim, __, child) {
+      final kurva = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+      return FadeTransition(
+        opacity: kurva,
+        child: SlideTransition(
+          position:
+              Tween(begin: const Offset(0, 0.05), end: Offset.zero)
+                  .animate(kurva),
+          child: child,
+        ),
+      );
+    },
+  );
+}
+
+class GreenWalletApp extends StatefulWidget {
+  const GreenWalletApp({super.key});
+  @override
+  State<GreenWalletApp> createState() => _GreenWalletAppState();
+}
+
+class _GreenWalletAppState extends State<GreenWalletApp> {
+  bool _gelap = false;
+  bool _masuk = false;
+  bool _tamu = false;
+
+  @override
+  void initState() {
+    super.initState();
+    Db.ambilPengaturan('mode_gelap').then((v) {
+      if (mounted && v == '1') setState(() => _gelap = true);
+    });
+    // Sudah login dari sesi sebelumnya: langsung masuk + sinkron.
+    if (Cloud.pengguna != null) {
+      _masuk = true;
+      unawaited(Cloud.sinkronkan());
+    }
+  }
+
+  void _ubahGelap(bool v) {
+    setState(() => _gelap = v);
+    Db.simpanPengaturan('mode_gelap', v ? '1' : '0');
+  }
+
+  ThemeData _tema(Brightness b) {
+    final gelap = b == Brightness.dark;
+    return ThemeData(
+      brightness: b,
+      colorScheme: ColorScheme.fromSeed(
+          seedColor: _hijau, brightness: b),
+      scaffoldBackgroundColor:
+          gelap ? const Color(0xFF0B1512) : const Color(0xFFF7FAF7),
+      useMaterial3: true,
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: gelap ? const Color(0xFF16241E) : Colors.white,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20)),
+      ),
+      appBarTheme: AppBarTheme(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        foregroundColor: gelap ? Colors.white : const Color(0xFF123524),
+        titleTextStyle: TextStyle(
+          color: gelap ? Colors.white : const Color(0xFF123524),
+          fontSize: 19,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Green Wallet',
+      debugShowCheckedModeBanner: false,
+      theme: _tema(Brightness.light),
+      darkTheme: _tema(Brightness.dark),
+      themeMode: _gelap ? ThemeMode.dark : ThemeMode.light,
+      home: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 500),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) =>
+            FadeTransition(opacity: anim, child: child),
+        child: _masuk
+            ? Kerangka(
+                key: ValueKey('kerangka-$_tamu-${Cloud.pengguna?.uid}'),
+                gelap: _gelap,
+                ubahGelap: _ubahGelap,
+                keluar: () async {
+                  await Cloud.keluar();
+                  if (mounted) {
+                    setState(() {
+                      _masuk = false;
+                      _tamu = false;
+                    });
+                  }
+                },
+              )
+            : Splash(
+                key: const ValueKey('splash'),
+                selesai: () => setState(() => _masuk = true),
+                tamu: () => setState(() {
+                  _tamu = true;
+                  _masuk = true;
+                }),
+              ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- splash
+class Splash extends StatefulWidget {
+  const Splash({super.key, required this.selesai, required this.tamu});
+  final VoidCallback selesai;
+  final VoidCallback tamu;
+  @override
+  State<Splash> createState() => _SplashState();
+}
+
+class _SplashState extends State<Splash>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(
+      vsync: this, duration: const Duration(milliseconds: 1800))
+    ..forward();
+
+  bool _proses = false;
+  String? _galat;
+
+  Future<void> _masukGoogle() async {
+    setState(() {
+      _proses = true;
+      _galat = null;
+    });
+    try {
+      final u = await Cloud.masukGoogle();
+      if (!mounted) return;
+      if (u != null) {
+        widget.selesai();
+      } else {
+        setState(() => _proses = false);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _proses = false;
+        _galat = 'Login gagal: $e';
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  Animation<double> _bagian(double awal, double akhir, [Curve kurva = Curves.easeOutCubic]) {
+    return CurvedAnimation(
+        parent: _c,
+        curve: Interval(awal, akhir, curve: kurva));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Container(
+        decoration: const BoxDecoration(gradient: _gradienHijau),
+        child: Stack(
+          children: [
+            Positioned(
+              top: -90,
+              right: -70,
+              child: _lingkaran(240, Colors.white.withValues(alpha: 0.10)),
+            ),
+            Positioned(
+              bottom: -120,
+              left: -80,
+              child: _lingkaran(300, Colors.white.withValues(alpha: 0.08)),
+            ),
+            SafeArea(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 36),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      ScaleTransition(
+                        scale: Tween(begin: 0.4, end: 1.0).animate(
+                            _bagian(0, 0.55, Curves.easeOutBack)),
+                        child: FadeTransition(
+                          opacity: _bagian(0, 0.4),
+                          child: Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Container(
+                                width: 170,
+                                height: 125,
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(28),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black
+                                          .withValues(alpha: 0.18),
+                                      blurRadius: 28,
+                                      offset: const Offset(0, 14),
+                                    ),
+                                  ],
+                                ),
+                                child: const Icon(
+                                  Icons.account_balance_wallet,
+                                  size: 84,
+                                  color: _hijau,
+                                ),
+                              ),
+                              Positioned(
+                                right: -14,
+                                top: 38,
+                                child: Container(
+                                  width: 52,
+                                  height: 34,
+                                  decoration: BoxDecoration(
+                                    color: _hijau,
+                                    borderRadius: BorderRadius.circular(17),
+                                  ),
+                                  child: const Center(
+                                    child: CircleAvatar(
+                                      radius: 7,
+                                      backgroundColor: Color(0xFFFFC107),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              Positioned(
+                                left: -26,
+                                bottom: -22,
+                                child: ScaleTransition(
+                                  scale: Tween(begin: 0.0, end: 1.0).animate(
+                                      _bagian(0.25, 0.7, Curves.easeOutBack)),
+                                  child: Container(
+                                    width: 72,
+                                    height: 72,
+                                    decoration: const BoxDecoration(
+                                      color: Color(0xFFFFC107),
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: const Center(
+                                      child: Text('Rp',
+                                          style: TextStyle(
+                                              fontSize: 24,
+                                              fontWeight: FontWeight.bold,
+                                              color: Color(0xFF8A6100))),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 64),
+                      FadeTransition(
+                        opacity: _bagian(0.35, 0.75),
+                        child: SlideTransition(
+                          position: Tween(
+                                  begin: const Offset(0, 0.35),
+                                  end: Offset.zero)
+                              .animate(_bagian(0.35, 0.8)),
+                          child: const Column(
+                            children: [
+                              Text('Green Wallet',
+                                  style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 38,
+                                      fontWeight: FontWeight.bold)),
+                              SizedBox(height: 10),
+                              Text(
+                                'Catatan Keuangan Harian\nLebih Mudah & Terorganisir',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 16,
+                                    height: 1.35),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 56),
+                      FadeTransition(
+                        opacity: _bagian(0.6, 1),
+                        child: Column(
+                          children: [
+                            FilledButton.icon(
+                              onPressed: _proses ? null : _masukGoogle,
+                              style: FilledButton.styleFrom(
+                                backgroundColor: Colors.white,
+                                foregroundColor: _hijauGelap,
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 32, vertical: 15),
+                                shape: RoundedRectangleBorder(
+                                    borderRadius:
+                                        BorderRadius.circular(28)),
+                              ),
+                              icon: _proses
+                                  ? const SizedBox(
+                                      width: 20,
+                                      height: 20,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2.5,
+                                          color: _hijauGelap),
+                                    )
+                                  : const Icon(Icons.login),
+                              label: Text(
+                                  _proses
+                                      ? 'Masuk & sinkron...'
+                                      : 'Masuk dengan Google',
+                                  style: const TextStyle(
+                                      fontSize: 17,
+                                      fontWeight: FontWeight.bold)),
+                            ),
+                            const SizedBox(height: 10),
+                            const Text(
+                              'Catatan tersimpan di akun Gmail kamu,\n'
+                              'aman saat ganti HP.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  color: Colors.white, fontSize: 13),
+                            ),
+                            TextButton(
+                              onPressed: _proses ? null : widget.tamu,
+                              child: const Text(
+                                'Lanjut tanpa akun (hanya di HP ini)',
+                                style: TextStyle(color: Colors.white),
+                              ),
+                            ),
+                            if (_galat != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 6),
+                                child: Text(_galat!,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                        color: Color(0xFFFFCDD2),
+                                        fontSize: 12.5)),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _lingkaran(double ukuran, Color warna) => Container(
+        width: ukuran,
+        height: ukuran,
+        decoration: BoxDecoration(color: warna, shape: BoxShape.circle),
+      );
+}
+
+// ---------------------------------------------------------------- kerangka
+class Kerangka extends StatefulWidget {
+  const Kerangka({
+    super.key,
+    required this.gelap,
+    required this.ubahGelap,
+    required this.keluar,
+  });
+  final bool gelap;
+  final ValueChanged<bool> ubahGelap;
+  final VoidCallback keluar;
+  @override
+  State<Kerangka> createState() => _KerangkaState();
+}
+
+class _KerangkaState extends State<Kerangka> {
+  int _tab = 0;
+  bool _memuat = true;
+  List<Transaksi> _semua = [];
+  DateTime _bulan = DateTime(DateTime.now().year, DateTime.now().month);
+  int _anggaran = 0;
+  bool _notifikasi = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _muat();
+    // Tarik data cloud lalu muat ulang tampilan.
+    Cloud.sinkronkan().then((_) {
+      if (mounted) _muat();
+    });
+  }
+
+  Future<void> _muat() async {
+    final data = await Db.semua();
+    final anggaran = await Db.ambilPengaturan('anggaran');
+    final notif = await Db.ambilPengaturan('notifikasi');
+    if (!mounted) return;
+    setState(() {
+      _semua = data;
+      _anggaran = int.tryParse(anggaran ?? '') ?? 0;
+      _notifikasi = notif != '0';
+      _memuat = false;
+    });
+  }
+
+  List<Transaksi> get _bulanIni => _semua
+      .where((t) =>
+          t.tanggal.year == _bulan.year && t.tanggal.month == _bulan.month)
+      .toList();
+
+  int _total(List<Transaksi> d, bool masuk) =>
+      d.where((t) => t.masuk == masuk).fold(0, (s, t) => s + t.jumlah);
+
+  Future<void> _bukaTambah({Transaksi? awal, String jenis = 'pengeluaran'}) async {
+    final hasil = await Navigator.push<bool>(
+      context,
+      ruteHalus(TambahTransaksi(awal: awal, jenisAwal: jenis)),
+    );
+    if (hasil == true) _muat();
+  }
+
+  Future<void> _scan() async {
+    final draf = await scanStruk(context);
+    if (draf == null || !mounted) return;
+    await _bukaTambah(awal: draf);
+  }
+
+  void _geserBulan(int delta) {
+    setState(
+        () => _bulan = DateTime(_bulan.year, _bulan.month + delta));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final halaman = <Widget>[
+      Beranda(
+        bulan: _bulan,
+        data: _bulanIni,
+        semua: _semua,
+        anggaran: _anggaran,
+        geserBulan: _geserBulan,
+        scan: _scan,
+        bukaTransaksi: (t) => _bukaTambah(awal: t),
+        lihatSemua: () => setState(() => _tab = 1),
+        lihatDiagram: () => setState(() => _tab = 2),
+        bukaDetail: (masuk) => Navigator.push(
+          context,
+          ruteHalus(DetailKategori(
+            masuk: masuk,
+            bulan: _bulan,
+            data: _bulanIni,
+            bukaTransaksi: (t) async {
+              await _bukaTambah(awal: t);
+            },
+          )),
+        ),
+      ),
+      Riwayat(
+        data: _semua,
+        bukaTransaksi: (t) => _bukaTambah(awal: t),
+      ),
+      Diagram(data: _semua),
+      Pengaturan(
+        gelap: widget.gelap,
+        ubahGelap: widget.ubahGelap,
+        notifikasi: _notifikasi,
+        ubahNotifikasi: (v) {
+          setState(() => _notifikasi = v);
+          Db.simpanPengaturan('notifikasi', v ? '1' : '0');
+        },
+        anggaran: _anggaran,
+        ubahAnggaran: (v) {
+          setState(() => _anggaran = v);
+          Db.simpanPengaturan('anggaran', '$v');
+        },
+        data: _semua,
+        keluar: widget.keluar,
+      ),
+    ];
+
+    return Scaffold(
+      body: _memuat
+          ? const Center(child: CircularProgressIndicator(color: _hijau))
+          : AnimatedSwitcher(
+              duration: const Duration(milliseconds: 380),
+              switchInCurve: Curves.easeOutCubic,
+              switchOutCurve: Curves.easeInCubic,
+              transitionBuilder: (child, anim) => FadeTransition(
+                opacity: anim,
+                child: SlideTransition(
+                  position: Tween(
+                          begin: const Offset(0.04, 0), end: Offset.zero)
+                      .animate(anim),
+                  child: child,
+                ),
+              ),
+              child: KeyedSubtree(
+                  key: ValueKey(_tab), child: halaman[_tab]),
+            ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => _bukaTambah(),
+        backgroundColor: _hijau,
+        foregroundColor: Colors.white,
+        shape: const CircleBorder(),
+        child: const Icon(Icons.add, size: 30),
+      ),
+      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+      bottomNavigationBar: BottomAppBar(
+        height: 74,
+        shape: const CircularNotchedRectangle(),
+        notchMargin: 8,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.spaceAround,
+          children: [
+            _itemNav(0, Icons.home, 'Beranda'),
+            _itemNav(1, Icons.history, 'Riwayat'),
+            const SizedBox(width: 56),
+            _itemNav(2, Icons.bar_chart, 'Diagram'),
+            _itemNav(3, Icons.settings, 'Pengaturan'),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _itemNav(int indeks, IconData ikon, String label) {
+    final aktif = _tab == indeks;
+    final warna = aktif ? _hijau : Colors.grey;
+    return InkWell(
+      onTap: () => setState(() => _tab = indeks),
+      borderRadius: BorderRadius.circular(16),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            AnimatedScale(
+              scale: aktif ? 1.18 : 1.0,
+              duration: const Duration(milliseconds: 250),
+              curve: Curves.easeOutBack,
+              child: Icon(ikon, color: warna, size: 24),
+            ),
+            Text(label,
+                style: TextStyle(
+                    color: warna,
+                    fontSize: 11,
+                    fontWeight:
+                        aktif ? FontWeight.bold : FontWeight.normal)),
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeOutCubic,
+              margin: const EdgeInsets.only(top: 2),
+              width: aktif ? 18 : 0,
+              height: 3,
+              decoration: BoxDecoration(
+                  color: _hijau, borderRadius: BorderRadius.circular(2)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- beranda
+class Beranda extends StatelessWidget {
+  const Beranda({
+    super.key,
+    required this.bulan,
+    required this.data,
+    required this.semua,
+    required this.anggaran,
+    required this.geserBulan,
+    required this.scan,
+    required this.bukaTransaksi,
+    required this.lihatSemua,
+    required this.lihatDiagram,
+    required this.bukaDetail,
+  });
+  final DateTime bulan;
+  final List<Transaksi> data;
+  final List<Transaksi> semua;
+  final int anggaran;
+  final ValueChanged<int> geserBulan;
+  final VoidCallback scan;
+  final ValueChanged<Transaksi> bukaTransaksi;
+  final VoidCallback lihatSemua;
+  final VoidCallback lihatDiagram;
+  final ValueChanged<bool> bukaDetail;
+
+  @override
+  Widget build(BuildContext context) {
+    final pemasukan =
+        data.where((t) => t.masuk).fold(0, (s, t) => s + t.jumlah);
+    final pengeluaran =
+        data.where((t) => !t.masuk).fold(0, (s, t) => s + t.jumlah);
+    final saldo = pemasukan - pengeluaran;
+    final terbaru = semua.take(5).toList();
+    final gelap = Theme.of(context).brightness == Brightness.dark;
+
+    return SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 110),
+        children: [
+          Muncul(
+            indeks: 0,
+            child: Row(
+              children: [
+                Container(
+                  width: 50,
+                  height: 50,
+                  decoration: const BoxDecoration(
+                      gradient: _gradienHijau, shape: BoxShape.circle),
+                  child: const Icon(Icons.account_balance_wallet,
+                      color: Colors.white, size: 27),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Halo, ${Cloud.pengguna?.displayName?.split(' ').first ?? 'Pengguna'}! 👋',
+                          style: TextStyle(
+                              fontSize: 18, fontWeight: FontWeight.bold)),
+                      Text('Semoga harimu menyenangkan',
+                          style: TextStyle(color: Colors.grey, fontSize: 12)),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.notifications_none),
+                  onPressed: () => ScaffoldMessenger.of(context)
+                      .showSnackBar(const SnackBar(
+                          content: Text('Belum ada notifikasi baru.'))),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 14),
+          Muncul(
+            indeks: 1,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                IconButton(
+                    icon: const Icon(Icons.chevron_left),
+                    onPressed: () => geserBulan(-1)),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 300),
+                  child: Text(labelBulan(bulan),
+                      key: ValueKey(labelBulan(bulan)),
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
+                ),
+                IconButton(
+                    icon: const Icon(Icons.chevron_right),
+                    onPressed: () => geserBulan(1)),
+              ],
+            ),
+          ),
+          Muncul(
+            indeks: 2,
+            child: Container(
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                gradient: _gradienHijau,
+                borderRadius: BorderRadius.circular(24),
+                boxShadow: [
+                  BoxShadow(
+                      color: _hijau.withValues(alpha: 0.35),
+                      blurRadius: 18,
+                      offset: const Offset(0, 10)),
+                ],
+              ),
+              child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => bukaDetail(true),
+                          child: _ringkasKartu('Pemasukan', pemasukan,
+                              Icons.arrow_circle_up),
+                        ),
+                      ),
+                      Container(
+                          width: 1,
+                          height: 44,
+                          color: Colors.white.withValues(alpha: 0.35)),
+                      Expanded(
+                        child: InkWell(
+                          onTap: () => bukaDetail(false),
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 16),
+                            child: _ringkasKartu('Pengeluaran', pengeluaran,
+                                Icons.arrow_circle_down),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Icon(Icons.account_balance_wallet,
+                            color: Colors.white),
+                      ),
+                      const SizedBox(width: 12),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('Saldo Saat Ini',
+                              style: TextStyle(color: Colors.white70)),
+                          AngkaAnimasi(saldo,
+                              gaya: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 26,
+                                  fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                    ],
+                  ),
+                  if (anggaran > 0) ...[
+                    const SizedBox(height: 16),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text('Anggaran ${rp(anggaran)}',
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 12)),
+                        Text(
+                            '${(pengeluaran / anggaran * 100).clamp(0, 999).toStringAsFixed(0)}% terpakai',
+                            style: const TextStyle(
+                                color: Colors.white70, fontSize: 12)),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: TweenAnimationBuilder<double>(
+                        tween: Tween(
+                            begin: 0,
+                            end: (pengeluaran / anggaran).clamp(0.0, 1.0)),
+                        duration: const Duration(milliseconds: 900),
+                        curve: Curves.easeOutCubic,
+                        builder: (_, v, __) => LinearProgressIndicator(
+                          value: v,
+                          minHeight: 9,
+                          backgroundColor:
+                              Colors.white.withValues(alpha: 0.3),
+                          color: pengeluaran > anggaran
+                              ? const Color(0xFFFFC107)
+                              : Colors.white,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 14),
+          Muncul(
+            indeks: 3,
+            child: OutlinedButton.icon(
+              onPressed: scan,
+              icon: const Icon(Icons.document_scanner),
+              label: const Text('Scan Struk — otomatis terhitung'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: _hijau,
+                side: const BorderSide(color: _hijau, width: 1.4),
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16)),
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+          Muncul(
+            indeks: 4,
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(18),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text('Tren Keuangan Bulan Ini',
+                              style: TextStyle(
+                                  fontSize: 16, fontWeight: FontWeight.bold)),
+                        ),
+                        TextButton(
+                            onPressed: lihatDiagram,
+                            child: const Text('Lihat Detail ›')),
+                      ],
+                    ),
+                    const Row(
+                      children: [
+                        _Legenda(warna: _hijau, label: 'Pemasukan'),
+                        SizedBox(width: 18),
+                        _Legenda(warna: _oranye, label: 'Pengeluaran'),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    TrenBatang(data: data, gelap: gelap),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+          Muncul(
+            indeks: 5,
+            child: Row(
+              children: [
+                const Expanded(
+                  child: Text('Transaksi Terbaru',
+                      style:
+                          TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                ),
+                TextButton(
+                    onPressed: lihatSemua, child: const Text('Lihat Semua ›')),
+              ],
+            ),
+          ),
+          if (terbaru.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 28),
+              child: Center(
+                  child: Text(
+                      'Belum ada transaksi. Ketuk tombol + atau scan struk.')),
+            )
+          else
+            for (var i = 0; i < terbaru.length; i++)
+              Muncul(
+                indeks: 6 + i,
+                child: ItemTransaksi(
+                    transaksi: terbaru[i],
+                    onTap: () => bukaTransaksi(terbaru[i])),
+              ),
+        ],
+      ),
+    );
+  }
+
+  Widget _ringkasKartu(String label, int nilai, IconData ikon) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(color: Colors.white70)),
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            Icon(ikon, color: Colors.white, size: 18),
+            const SizedBox(width: 5),
+            Flexible(
+              child: AngkaAnimasi(nilai,
+                  gaya: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold)),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+class _Legenda extends StatelessWidget {
+  const _Legenda({required this.warna, required this.label});
+  final Color warna;
+  final String label;
+  @override
+  Widget build(BuildContext context) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          CircleAvatar(radius: 5, backgroundColor: warna),
+          const SizedBox(width: 6),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
+      );
+}
+
+/// Grafik batang Sen–Min, batang tumbuh halus saat data berubah.
+class TrenBatang extends StatelessWidget {
+  const TrenBatang({super.key, required this.data, required this.gelap});
+  final List<Transaksi> data;
+  final bool gelap;
+
+  @override
+  Widget build(BuildContext context) {
+    const hari = ['Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab', 'Min'];
+    final masuk = List.filled(7, 0);
+    final keluar = List.filled(7, 0);
+    for (final t in data) {
+      final i = t.tanggal.weekday - 1;
+      if (t.masuk) {
+        masuk[i] += t.jumlah;
+      } else {
+        keluar[i] += t.jumlah;
+      }
+    }
+    final maks = [...masuk, ...keluar].fold(1, math.max);
+    return SizedBox(
+      height: 150,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          for (var i = 0; i < 7; i++)
+            Expanded(
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      _batang(masuk[i] / maks, _hijau),
+                      const SizedBox(width: 3),
+                      _batang(keluar[i] / maks, _oranye),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(hari[i],
+                      style:
+                          const TextStyle(fontSize: 11, color: Colors.grey)),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _batang(double rasio, Color warna) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 850),
+      curve: Curves.easeOutCubic,
+      width: 11,
+      height: 8 + 104 * rasio.clamp(0.0, 1.0),
+      decoration: BoxDecoration(
+        color: warna,
+        borderRadius:
+            const BorderRadius.vertical(top: Radius.circular(6)),
+      ),
+    );
+  }
+}
+
+class ItemTransaksi extends StatelessWidget {
+  const ItemTransaksi({super.key, required this.transaksi, this.onTap});
+  final Transaksi transaksi;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = transaksi;
+    final warna = warnaKategori(t.kategori);
+    return Card(
+      margin: const EdgeInsets.only(bottom: 10),
+      child: ListTile(
+        onTap: onTap,
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        leading: Container(
+          width: 48,
+          height: 48,
+          decoration: BoxDecoration(
+            color: warna.withValues(alpha: 0.16),
+            shape: BoxShape.circle,
+          ),
+          child: Icon(ikonKategori(t.kategori), color: warna),
+        ),
+        title: Text(t.catatan.isEmpty ? t.kategori : t.catatan,
+            style: const TextStyle(fontWeight: FontWeight.w600)),
+        subtitle: Text('${t.kategori} • ${labelTanggal(t.tanggal)}',
+            style: const TextStyle(fontSize: 12)),
+        trailing: AngkaAnimasi(
+          t.jumlah,
+          awalan: t.masuk ? '+ ' : '- ',
+          gaya: TextStyle(
+            fontWeight: FontWeight.bold,
+            color: t.masuk ? _hijau : _merah,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ------------------------------------------------------- detail per kategori
+class DetailKategori extends StatelessWidget {
+  const DetailKategori({
+    super.key,
+    required this.masuk,
+    required this.bulan,
+    required this.data,
+    required this.bukaTransaksi,
+  });
+  final bool masuk;
+  final DateTime bulan;
+  final List<Transaksi> data;
+  final ValueChanged<Transaksi> bukaTransaksi;
+
+  @override
+  Widget build(BuildContext context) {
+    final daftar = data.where((t) => t.masuk == masuk).toList();
+    final total = daftar.fold(0, (s, t) => s + t.jumlah);
+    final perKategori = <String, int>{};
+    for (final t in daftar) {
+      perKategori[t.kategori] = (perKategori[t.kategori] ?? 0) + t.jumlah;
+    }
+    final urut = perKategori.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(masuk ? 'Pemasukan' : 'Pengeluaran'),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: 16),
+            child: Center(child: Text(labelBulan(bulan))),
+          ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
+        children: [
+          Muncul(
+            indeks: 0,
+            child: Container(
+              padding: const EdgeInsets.all(22),
+              decoration: BoxDecoration(
+                gradient: _gradienHijau,
+                borderRadius: BorderRadius.circular(24),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: const Icon(Icons.account_balance_wallet,
+                        color: Colors.white, size: 30),
+                  ),
+                  const SizedBox(width: 16),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(masuk ? 'Total Pemasukan' : 'Total Pengeluaran',
+                          style: const TextStyle(color: Colors.white70)),
+                      AngkaAnimasi(total,
+                          gaya: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 27,
+                              fontWeight: FontWeight.bold)),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          if (urut.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 32),
+              child: Center(child: Text('Belum ada data bulan ini.')),
+            )
+          else
+            for (var i = 0; i < urut.length; i++)
+              Muncul(
+                indeks: i + 1,
+                child: Card(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 14, vertical: 8),
+                    leading: Container(
+                      width: 52,
+                      height: 52,
+                      decoration: BoxDecoration(
+                        color: warnaKategori(urut[i].key)
+                            .withValues(alpha: 0.16),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(ikonKategori(urut[i].key),
+                          color: warnaKategori(urut[i].key)),
+                    ),
+                    title: Text(urut[i].key,
+                        style: const TextStyle(fontWeight: FontWeight.w600)),
+                    subtitle: Text(
+                      total == 0
+                          ? '0%'
+                          : '${(urut[i].value / total * 100).toStringAsFixed(1)}%',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        AngkaAnimasi(urut[i].value,
+                            gaya: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: masuk ? _hijau : _merah)),
+                        const Icon(Icons.chevron_right, color: Colors.grey),
+                      ],
+                    ),
+                    onTap: () => Navigator.push(
+                      context,
+                      ruteHalus(Scaffold(
+                        appBar: AppBar(title: Text(urut[i].key)),
+                        body: ListView(
+                          padding: const EdgeInsets.all(18),
+                          children: [
+                            for (final t in daftar
+                                .where((x) => x.kategori == urut[i].key))
+                              ItemTransaksi(
+                                  transaksi: t,
+                                  onTap: () => bukaTransaksi(t)),
+                          ],
+                        ),
+                      )),
+                    ),
+                  ),
+                ),
+              ),
+          if (masuk) ...[
+            const SizedBox(height: 10),
+            Muncul(
+              indeks: urut.length + 1,
+              child: Container(
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: _hijau.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: const Row(
+                  children: [
+                    Icon(Icons.eco, color: _hijau, size: 34),
+                    SizedBox(width: 14),
+                    Expanded(
+                      child: Text(
+                          'Terus pertahankan kebiasaan baik ini! 💚',
+                          style: TextStyle(fontWeight: FontWeight.w600)),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- riwayat
+class Riwayat extends StatefulWidget {
+  const Riwayat({super.key, required this.data, required this.bukaTransaksi});
+  final List<Transaksi> data;
+  final ValueChanged<Transaksi> bukaTransaksi;
+  @override
+  State<Riwayat> createState() => _RiwayatState();
+}
+
+class _RiwayatState extends State<Riwayat> {
+  String _filter = 'Semua';
+  String _cari = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final daftar = widget.data.where((t) {
+      if (_filter == 'Pemasukan' && !t.masuk) return false;
+      if (_filter == 'Pengeluaran' && t.masuk) return false;
+      if (_cari.isNotEmpty &&
+          !'${t.kategori} ${t.catatan}'
+              .toLowerCase()
+              .contains(_cari.toLowerCase())) {
+        return false;
+      }
+      return true;
+    }).toList();
+
+    return SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 110),
+        children: [
+          const Text('Riwayat',
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 14),
+          TextField(
+            onChanged: (v) => setState(() => _cari = v),
+            decoration: InputDecoration(
+              hintText: 'Cari kategori atau catatan…',
+              prefixIcon: const Icon(Icons.search),
+              filled: true,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(16),
+                borderSide: BorderSide.none,
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              for (final f in ['Semua', 'Pemasukan', 'Pengeluaran'])
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 250),
+                    child: ChoiceChip(
+                      label: Text(f),
+                      selected: _filter == f,
+                      selectedColor: _hijau,
+                      labelStyle: TextStyle(
+                          color: _filter == f ? Colors.white : null,
+                          fontWeight: FontWeight.w600),
+                      onSelected: (_) => setState(() => _filter = f),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 16),
+          if (daftar.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 40),
+              child: Center(child: Text('Tidak ada transaksi.')),
+            )
+          else
+            for (var i = 0; i < daftar.length; i++)
+              Muncul(
+                indeks: i.clamp(0, 12),
+                child: ItemTransaksi(
+                    transaksi: daftar[i],
+                    onTap: () => widget.bukaTransaksi(daftar[i])),
+              ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- diagram
+class Diagram extends StatefulWidget {
+  const Diagram({super.key, required this.data});
+  final List<Transaksi> data;
+  @override
+  State<Diagram> createState() => _DiagramState();
+}
+
+class _DiagramState extends State<Diagram> {
+  String _periode = 'Bulan';
+
+  List<Transaksi> get _terfilter {
+    final sekarang = DateTime.now();
+    return widget.data.where((t) {
+      switch (_periode) {
+        case 'Minggu':
+          return sekarang.difference(t.tanggal).inDays < 7 &&
+              !t.tanggal.isAfter(sekarang);
+        case 'Tahun':
+          return t.tanggal.year == sekarang.year;
+        default:
+          return t.tanggal.year == sekarang.year &&
+              t.tanggal.month == sekarang.month;
+      }
+    }).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final data = _terfilter;
+    final pemasukan =
+        data.where((t) => t.masuk).fold(0, (s, t) => s + t.jumlah);
+    final pengeluaran =
+        data.where((t) => !t.masuk).fold(0, (s, t) => s + t.jumlah);
+    final perKategori = <String, int>{};
+    for (final t in data.where((t) => !t.masuk)) {
+      perKategori[t.kategori] = (perKategori[t.kategori] ?? 0) + t.jumlah;
+    }
+    final urut = perKategori.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final maks = math.max(pemasukan, pengeluaran).clamp(1, 1 << 62);
+
+    return SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 110),
+        children: [
+          const Text('Diagram Keuangan',
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.all(5),
+            decoration: BoxDecoration(
+              color: _hijau.withValues(alpha: 0.10),
+              borderRadius: BorderRadius.circular(28),
+            ),
+            child: Row(
+              children: [
+                for (final p in ['Minggu', 'Bulan', 'Tahun'])
+                  Expanded(
+                    child: GestureDetector(
+                      onTap: () => setState(() => _periode = p),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 300),
+                        curve: Curves.easeOutCubic,
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        decoration: BoxDecoration(
+                          color: _periode == p ? _hijau : Colors.transparent,
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                        child: Text(p,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: _periode == p ? Colors.white : null)),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 18),
+          Muncul(
+            indeks: 0,
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: urut.isEmpty
+                    ? const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 36),
+                        child: Center(
+                            child: Text(
+                                'Belum ada pengeluaran pada periode ini.')),
+                      )
+                    : Row(
+                        children: [
+                          SizedBox(
+                            width: 158,
+                            height: 158,
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                TweenAnimationBuilder<double>(
+                                  key: ValueKey('donut-$_periode-$pengeluaran'),
+                                  tween: Tween(begin: 0, end: 1),
+                                  duration:
+                                      const Duration(milliseconds: 1000),
+                                  curve: Curves.easeOutCubic,
+                                  builder: (_, v, __) => CustomPaint(
+                                    size: const Size(158, 158),
+                                    painter: _DonutPainter(
+                                        urut, pengeluaran, v),
+                                  ),
+                                ),
+                                Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    AngkaAnimasi(pengeluaran,
+                                        gaya: const TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 16)),
+                                    const Text('Total Pengeluaran',
+                                        style: TextStyle(
+                                            fontSize: 10,
+                                            color: Colors.grey)),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 18),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                for (final e in urut)
+                                  Padding(
+                                    padding:
+                                        const EdgeInsets.only(bottom: 10),
+                                    child: Row(
+                                      children: [
+                                        CircleAvatar(
+                                            radius: 6,
+                                            backgroundColor:
+                                                warnaKategori(e.key)),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                            child: Text(e.key,
+                                                style: const TextStyle(
+                                                    fontSize: 12))),
+                                        Text(
+                                          pengeluaran == 0
+                                              ? '0%'
+                                              : '${(e.value / pengeluaran * 100).toStringAsFixed(1)}%',
+                                          style: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.bold),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+              ),
+            ),
+          ),
+          if (urut.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Muncul(
+              indeks: 1,
+              child: Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: _hijau.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.lightbulb, color: Color(0xFFFFC107)),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        'Pengeluaran terbesar periode ini adalah '
+                        '${urut.first.key} '
+                        '(${(urut.first.value / pengeluaran * 100).toStringAsFixed(1)}%)',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 22),
+          const Text('Perbandingan',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 14),
+          Muncul(
+            indeks: 2,
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Expanded(
+                        child: _kolomBanding(
+                            'Pemasukan', pemasukan, pemasukan / maks, _hijau)),
+                    const SizedBox(width: 28),
+                    Expanded(
+                        child: _kolomBanding('Pengeluaran', pengeluaran,
+                            pengeluaran / maks, _oranye)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _kolomBanding(String label, int nilai, double rasio, Color warna) {
+    return Column(
+      children: [
+        AngkaAnimasi(nilai,
+            gaya: const TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 8),
+        AnimatedContainer(
+          duration: const Duration(milliseconds: 900),
+          curve: Curves.easeOutCubic,
+          width: 44,
+          height: 14 + 110 * rasio.clamp(0.0, 1.0),
+          decoration: BoxDecoration(
+            color: warna,
+            borderRadius: BorderRadius.circular(10),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(label, style: const TextStyle(color: Colors.grey)),
+      ],
+    );
+  }
+}
+
+class _DonutPainter extends CustomPainter {
+  _DonutPainter(this.urut, this.total, this.progres);
+  final List<MapEntry<String, int>> urut;
+  final int total;
+  final double progres;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (total <= 0) return;
+    final rect = Offset.zero & size;
+    var mulai = -math.pi / 2;
+    final cat = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 26
+      ..strokeCap = StrokeCap.butt;
+    for (final e in urut) {
+      final sapuan = (e.value / total) * math.pi * 2 * progres;
+      cat.color = warnaKategori(e.key);
+      canvas.drawArc(rect.deflate(14), mulai, sapuan, false, cat);
+      mulai += (e.value / total) * math.pi * 2;
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DonutPainter lama) =>
+      lama.progres != progres || lama.total != total;
+}
+
+// ---------------------------------------------------------------- pengaturan
+class Pengaturan extends StatelessWidget {
+  const Pengaturan({
+    super.key,
+    required this.gelap,
+    required this.ubahGelap,
+    required this.notifikasi,
+    required this.ubahNotifikasi,
+    required this.anggaran,
+    required this.ubahAnggaran,
+    required this.data,
+    required this.keluar,
+  });
+  final bool gelap;
+  final ValueChanged<bool> ubahGelap;
+  final bool notifikasi;
+  final ValueChanged<bool> ubahNotifikasi;
+  final int anggaran;
+  final ValueChanged<int> ubahAnggaran;
+  final List<Transaksi> data;
+  final VoidCallback keluar;
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 110),
+        children: [
+          const Text('Pengaturan',
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 18),
+          Muncul(
+            indeks: 0,
+            child: Row(
+              children: [
+                Container(
+                  width: 64,
+                  height: 64,
+                  decoration: const BoxDecoration(
+                      gradient: _gradienHijau, shape: BoxShape.circle),
+                  child: const Icon(Icons.account_balance_wallet,
+                      color: Colors.white, size: 34),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          Cloud.pengguna?.displayName ??
+                              'Green Wallet',
+                          style: const TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold)),
+                      Text(
+                          Cloud.pengguna?.email ??
+                              'Mode tamu — data hanya di HP ini',
+                          style:
+                              const TextStyle(color: Colors.grey)),
+                      Text(Cloud.status,
+                          style: const TextStyle(
+                              color: Colors.grey, fontSize: 12)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 22),
+          Muncul(
+            indeks: 1,
+            child: Card(
+              child: Column(
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.track_changes, color: _merah),
+                    title: const Text('Atur Anggaran Bulanan'),
+                    subtitle: Text(anggaran > 0
+                        ? rp(anggaran)
+                        : 'Belum diatur'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _dialogAnggaran(context),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  SwitchListTile(
+                    secondary:
+                        const Icon(Icons.dark_mode, color: Color(0xFF5B8DEF)),
+                    title: const Text('Mode Gelap'),
+                    value: gelap,
+                    activeThumbColor: _hijau,
+                    onChanged: ubahGelap,
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.notifications,
+                        color: Color(0xFFFF9800)),
+                    title: const Text('Notifikasi'),
+                    value: notifikasi,
+                    activeThumbColor: _hijau,
+                    onChanged: ubahNotifikasi,
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.description,
+                        color: Color(0xFF42A5F5)),
+                    title: const Text('Ekspor Laporan'),
+                    subtitle: const Text('CSV tersalin & tersimpan'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _ekspor(context),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.cloud_sync,
+                        color: Color(0xFF26C281)),
+                    title: const Text('Sinkronkan Sekarang'),
+                    subtitle: Text(Cloud.pengguna == null
+                        ? 'Login dulu supaya catatan tersimpan di akun'
+                        : Cloud.status),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () async {
+                      await Cloud.sinkronkan();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(content: Text(Cloud.status)));
+                      }
+                    },
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.cloud_upload,
+                        color: Color(0xFF26C281)),
+                    title: const Text('Backup Data'),
+                    subtitle: const Text('Salinan database lokal'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _backup(context),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.info, color: Colors.grey),
+                    title: const Text('Tentang Aplikasi'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => showAboutDialog(
+                      context: context,
+                      applicationName: 'Green Wallet',
+                      applicationVersion: '1.1.0',
+                      applicationIcon: const Icon(
+                          Icons.account_balance_wallet,
+                          color: _hijau,
+                          size: 44),
+                      children: const [
+                        Text('Catatan keuangan harian lebih mudah & '
+                            'terorganisir. Login Google menyimpan catatan '
+                            'di akunmu (cloud) dan tetap bisa offline; '
+                            'scan struk dibaca otomatis di perangkat.'),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 22),
+          Muncul(
+            indeks: 2,
+            child: FilledButton(
+              onPressed: keluar,
+              style: FilledButton.styleFrom(
+                backgroundColor: _hijau.withValues(alpha: 0.16),
+                foregroundColor: _hijauGelap,
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(18)),
+              ),
+              child: Text(Cloud.pengguna == null ? 'Keluar' : 'Keluar dari Akun',
+                  style:
+                      TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _dialogAnggaran(BuildContext context) async {
+    final kontrol = TextEditingController(
+        text: anggaran > 0 ? '$anggaran' : '');
+    final hasil = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Anggaran Bulanan'),
+        content: TextField(
+          controller: kontrol,
+          keyboardType: TextInputType.number,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+          decoration: const InputDecoration(
+              prefixText: 'Rp ', labelText: 'Batas pengeluaran / bulan'),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Batal')),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(ctx, int.tryParse(kontrol.text) ?? 0),
+            child: const Text('Simpan'),
+          ),
+        ],
+      ),
+    );
+    if (hasil != null) ubahAnggaran(hasil);
+  }
+
+  Future<void> _ekspor(BuildContext context) async {
+    final baris = StringBuffer('Tanggal,Jenis,Kategori,Catatan,Jumlah\n');
+    for (final t in data.reversed) {
+      baris.writeln(
+          '${t.tanggal.toIso8601String().substring(0, 10)},${t.jenis},'
+          '"${t.kategori}","${t.catatan.replaceAll('"', '""')}",${t.jumlah}');
+    }
+    final dir = await getApplicationDocumentsDirectory();
+    final berkas = File('${dir.path}/laporan-green-wallet.csv');
+    await berkas.writeAsString(baris.toString());
+    await Clipboard.setData(ClipboardData(text: baris.toString()));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Laporan tersalin & tersimpan: ${berkas.path}')));
+  }
+
+  Future<void> _backup(BuildContext context) async {
+    final dir = await getApplicationDocumentsDirectory();
+    final sumber = File('${dir.path}/green_wallet.db');
+    final cap = DateTime.now()
+        .toIso8601String()
+        .replaceAll(RegExp(r'[^0-9]'), '')
+        .substring(0, 14);
+    final tujuan = File('${dir.path}/backup-green-wallet-$cap.db');
+    await sumber.copy(tujuan.path);
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Backup tersimpan: ${tujuan.path}')));
+  }
+}
+
+// ------------------------------------------------------------- tambah / edit
+class TambahTransaksi extends StatefulWidget {
+  const TambahTransaksi({super.key, this.awal, this.jenisAwal = 'pengeluaran'});
+  final Transaksi? awal;
+  final String jenisAwal;
+  @override
+  State<TambahTransaksi> createState() => _TambahTransaksiState();
+}
+
+class _TambahTransaksiState extends State<TambahTransaksi> {
+  late String _jenis;
+  late String _kategori;
+  late DateTime _tanggal;
+  late final TextEditingController _jumlah;
+  late final TextEditingController _catatan;
+
+  List<String> get _pilihan =>
+      _jenis == 'pemasukan' ? sumberPemasukan : kategoriPengeluaran;
+
+  @override
+  void initState() {
+    super.initState();
+    final a = widget.awal;
+    _jenis = a?.jenis ?? widget.jenisAwal;
+    _kategori = a == null
+        ? _pilihan.first
+        : (_jenis == 'pemasukan'
+            ? (_pilihan.contains(a.kategori) ? a.kategori : _pilihan.first)
+            : namaKategoriBaru(a.kategori));
+    _tanggal = a?.tanggal ?? DateTime.now();
+    _jumlah = TextEditingController(
+        text: (a != null && a.jumlah > 0) ? '${a.jumlah}' : '');
+    _catatan = TextEditingController(text: a?.catatan ?? '');
+  }
+
+  @override
+  void dispose() {
+    _jumlah.dispose();
+    _catatan.dispose();
+    super.dispose();
+  }
+
+  Future<void> _scanDiFormulir() async {
+    final draf = await scanStruk(context);
+    if (draf == null || !mounted) return;
+    setState(() {
+      _jenis = 'pengeluaran';
+      _kategori = draf.kategori;
+      _tanggal = draf.tanggal;
+      _jumlah.text = draf.jumlah > 0 ? '${draf.jumlah}' : '';
+      _catatan.text = draf.catatan;
+    });
+  }
+
+  Future<void> _simpan() async {
+    final jumlah = int.tryParse(_jumlah.text) ?? 0;
+    if (jumlah <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Isi nominalnya dulu ya.')));
+      return;
+    }
+    await Db.simpan(Transaksi(
+      id: widget.awal?.id,
+      jenis: _jenis,
+      jumlah: jumlah,
+      kategori: _kategori,
+      catatan: _catatan.text.trim(),
+      tanggal: _tanggal,
+    ));
+    if (mounted) Navigator.pop(context, true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final edit = widget.awal?.id != null;
+    return Scaffold(
+      appBar: AppBar(title: Text(edit ? 'Edit Transaksi' : 'Tambah Transaksi')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
+        children: [
+          Muncul(
+            indeks: 0,
+            child: Container(
+              padding: const EdgeInsets.all(5),
+              decoration: BoxDecoration(
+                color: _hijau.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(28),
+              ),
+              child: Row(
+                children: [
+                  _tabJenis('pengeluaran', 'Pengeluaran ↓'),
+                  _tabJenis('pemasukan', '↑ Pemasukan'),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 18),
+          Muncul(
+            indeks: 1,
+            child: TextField(
+              controller: _jumlah,
+              keyboardType: TextInputType.number,
+              textAlign: TextAlign.center,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              style: const TextStyle(
+                  fontSize: 34, fontWeight: FontWeight.bold),
+              decoration: InputDecoration(
+                hintText: '0',
+                prefixText: 'Rp ',
+                filled: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 20),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(20),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ),
+          if (_jenis == 'pengeluaran') ...[
+            const SizedBox(height: 12),
+            Muncul(
+              indeks: 2,
+              child: OutlinedButton.icon(
+                onPressed: _scanDiFormulir,
+                icon: const Icon(Icons.document_scanner),
+                label: const Text('Scan Struk'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: _hijau,
+                  side: const BorderSide(color: _hijau, width: 1.4),
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(16)),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 20),
+          Muncul(
+            indeks: 3,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 350),
+              switchInCurve: Curves.easeOutCubic,
+              transitionBuilder: (child, anim) =>
+                  FadeTransition(opacity: anim, child: child),
+              child: GridView.builder(
+                key: ValueKey(_jenis),
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate:
+                    const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 3,
+                  mainAxisSpacing: 14,
+                  crossAxisSpacing: 10,
+                  childAspectRatio: 0.92,
+                ),
+                itemCount: _pilihan.length,
+                itemBuilder: (_, i) {
+                  final k = _pilihan[i];
+                  final aktif = _kategori == k;
+                  final warna = warnaKategori(k);
+                  return GestureDetector(
+                    onTap: () => setState(() => _kategori = k),
+                    child: AnimatedScale(
+                      scale: aktif ? 1.06 : 1.0,
+                      duration: const Duration(milliseconds: 220),
+                      curve: Curves.easeOutBack,
+                      child: Column(
+                        children: [
+                          AnimatedContainer(
+                            duration: const Duration(milliseconds: 250),
+                            width: 62,
+                            height: 62,
+                            decoration: BoxDecoration(
+                              color: warna.withValues(
+                                  alpha: aktif ? 0.32 : 0.15),
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: aktif ? _hijau : Colors.transparent,
+                                width: 2.4,
+                              ),
+                            ),
+                            child: Icon(ikonKategori(k),
+                                color: warna, size: 29),
+                          ),
+                          const SizedBox(height: 7),
+                          Text(
+                            k == 'Makanan & Minuman' ? 'Makanan' : k,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: aktif
+                                  ? FontWeight.bold
+                                  : FontWeight.normal,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Muncul(
+            indeks: 4,
+            child: TextField(
+              controller: _catatan,
+              decoration: InputDecoration(
+                hintText: 'Catatan (Opsional)',
+                prefixIcon: const Icon(Icons.edit_outlined),
+                filled: true,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(16),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          Muncul(
+            indeks: 5,
+            child: OutlinedButton.icon(
+              onPressed: () async {
+                final d = await showDatePicker(
+                  context: context,
+                  initialDate: _tanggal,
+                  firstDate: DateTime(2020),
+                  lastDate: DateTime(2100),
+                );
+                if (d != null) setState(() => _tanggal = d);
+              },
+              icon: const Icon(Icons.calendar_month),
+              label: Text(labelTanggal(_tanggal)),
+              style: OutlinedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16)),
+              ),
+            ),
+          ),
+          const SizedBox(height: 22),
+          Muncul(
+            indeks: 6,
+            child: FilledButton(
+              onPressed: _simpan,
+              style: FilledButton.styleFrom(
+                backgroundColor: _hijau,
+                padding: const EdgeInsets.symmetric(vertical: 17),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(28)),
+              ),
+              child: const Text('Simpan',
+                  style:
+                      TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+            ),
+          ),
+          if (edit)
+            TextButton(
+              onPressed: () async {
+                await Db.hapus(widget.awal!.id!);
+                if (mounted) Navigator.pop(context, true);
+              },
+              child: const Text('Hapus transaksi',
+                  style: TextStyle(color: _merah)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _tabJenis(String jenis, String label) {
+    final aktif = _jenis == jenis;
+    return Expanded(
+      child: GestureDetector(
+        onTap: () => setState(() {
+          _jenis = jenis;
+          if (!_pilihan.contains(_kategori)) _kategori = _pilihan.first;
+        }),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOutCubic,
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          decoration: BoxDecoration(
+            color: aktif ? _hijau : Colors.transparent,
+            borderRadius: BorderRadius.circular(24),
+          ),
+          child: Text(label,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                  fontWeight: FontWeight.bold,
+                  color: aktif ? Colors.white : _hijau)),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- scan struk
+/// Foto/galeri -> OCR ML Kit resolusi tinggi -> parser Total paling bawah.
+/// Hasil selalu masuk formulir konfirmasi, tidak langsung tersimpan.
+Future<Transaksi?> scanStruk(BuildContext context) async {
+  final sumber = await showModalBottomSheet<ImageSource>(
+    context: context,
+    showDragHandle: true,
+    builder: (ctx) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            leading: const Icon(Icons.photo_camera, color: _hijau),
+            title: const Text('Foto struk pakai kamera'),
+            onTap: () => Navigator.pop(ctx, ImageSource.camera),
+          ),
+          ListTile(
+            leading: const Icon(Icons.photo_library, color: _hijau),
+            title: const Text('Pilih dari galeri'),
+            onTap: () => Navigator.pop(ctx, ImageSource.gallery),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (sumber == null || !context.mounted) return null;
+
+  final foto = await ImagePicker().pickImage(
+    source: sumber,
+    maxWidth: 3200,
+    maxHeight: 3200,
+    imageQuality: 95,
+  );
+  if (foto == null || !context.mounted) return null;
+
+  showDialog<void>(
+    context: context,
+    barrierDismissible: false,
+    builder: (_) => const AlertDialog(
+      content: Row(
+        children: [
+          CircularProgressIndicator(color: _hijau),
+          SizedBox(width: 16),
+          Expanded(child: Text('Membaca struk…')),
+        ],
+      ),
+    ),
+  );
+
+  HasilScan hasil;
+  try {
+    hasil = await _ocrStruk(File(foto.path));
+  } catch (_) {
+    hasil = HasilScan();
+  }
+  if (!context.mounted) return null;
+  Navigator.pop(context);
+
+  return Transaksi(
+    jenis: 'pengeluaran',
+    jumlah: hasil.total,
+    kategori: namaKategoriBaru(hasil.kategori),
+    catatan: hasil.toko,
+    tanggal: hasil.tanggal ?? DateTime.now(),
+  );
+}
+
+Future<HasilScan> _ocrStruk(File berkas) async {
+  final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+  try {
+    final r = await recognizer
+        .processImage(InputImage.fromFilePath(berkas.path));
+    final baris = <(double, double, String)>[];
+    for (final blok in r.blocks) {
+      for (final l in blok.lines) {
+        baris.add((l.boundingBox.top, l.boundingBox.left, l.text));
+      }
+    }
+    baris.sort((a, b) {
+      final dy = a.$1.compareTo(b.$1);
+      return dy != 0 ? dy : a.$2.compareTo(b.$2);
+    });
+    return StrukParser.parse(baris.map((b) => b.$3).join('\n'));
+  } finally {
+    await recognizer.close();
+  }
+}
