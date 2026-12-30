@@ -40,22 +40,15 @@ jobs:
       - name: Pasang ikon dompet hijau
         run: |
           if [ -f icon.png ]; then
-            python3 - <<'PY'
-          import pathlib
-          p = pathlib.Path("pubspec.yaml")
-          t = p.read_text()
-          if "flutter_launcher_icons:" not in t:
-              t += """
+            cat > flutter_launcher_icons.yaml <<'EOF'
           flutter_launcher_icons:
             android: true
             ios: false
             image_path: "icon.png"
             adaptive_icon_background: "#0FA47A"
             adaptive_icon_foreground: "icon.png"
-          """
-              p.write_text(t)
-          PY
-            dart run flutter_launcher_icons
+          EOF
+            dart run flutter_launcher_icons -f flutter_launcher_icons.yaml
           else
             echo "icon.png di root repo belum ada, ikon lama dipakai"
           fi
