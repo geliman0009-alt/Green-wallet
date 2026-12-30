@@ -124,17 +124,34 @@ class Transaksi {
         terhapus: ((m['terhapus'] as int?) ?? 0) == 1,
       );
 
-  factory Transaksi.fromCloud(String id, Map<String, dynamic> m) =>
-      Transaksi(
-        jenis: m['jenis'] as String,
-        jumlah: (m['jumlah'] as num).toInt(),
-        kategori: m['kategori'] as String,
-        catatan: (m['catatan'] as String?) ?? '',
-        tanggal: DateTime.parse(m['tanggal'] as String),
-        cloudId: id,
-        diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
-        terhapus: m['terhapus'] == true,
-      );
+  static Transaksi? fromCloudAman(String id, Map<String, dynamic> m) {
+    final jenis = m['jenis'];
+    final jumlah = m['jumlah'];
+    final kategori = m['kategori'];
+    final tanggal = DateTime.tryParse('${m['tanggal']}');
+    if (jenis is! String ||
+        !const {'pengeluaran', 'pemasukan'}.contains(jenis) ||
+        jumlah is! num ||
+        jumlah <= 0 ||
+        jumlah > 1000000000000 ||
+        kategori is! String ||
+        kategori.isEmpty ||
+        kategori.length > 80 ||
+        tanggal == null) {
+      return null; // dokumen rusak/asing dilewati, sinkron tidak mati
+    }
+    return Transaksi(
+      jenis: jenis,
+      jumlah: jumlah.toInt(),
+      kategori: kategori,
+      catatan: '${m['catatan'] ?? ''}'.substring(
+          0, math.min(500, '${m['catatan'] ?? ''}'.length)),
+      tanggal: tanggal,
+      cloudId: id,
+      diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
+      terhapus: m['terhapus'] == true,
+    );
+  }
 }
 
 // ---------------------------------------------------------------- database
@@ -240,6 +257,15 @@ class Db {
   static Future<void> kosongkan() async {
     final d = await db;
     await d.delete('transaksi');
+    await d.delete('pengaturan',
+        where: 'kunci IN (?, ?, ?, ?, ?)',
+        whereArgs: [
+          'anggaran',
+          'notifikasi',
+          'mode_gelap',
+          'pengaturan_cap',
+          'pemilik_uid'
+        ]);
   }
 
   static Future<List<Transaksi>> semua() async {
@@ -264,6 +290,13 @@ class Db {
         conflictAlgorithm: ConflictAlgorithm.replace);
     if (keCloud &&
         const {'anggaran', 'notifikasi', 'mode_gelap'}.contains(kunci)) {
+      await d.insert(
+          'pengaturan',
+          {
+            'kunci': 'pengaturan_cap',
+            'nilai': '${DateTime.now().millisecondsSinceEpoch}'
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace);
       unawaited(Cloud.sinkronkan());
     }
   }
@@ -278,6 +311,7 @@ class Db {
 class Cloud {
   static bool siap = true; // false bila Firebase belum terpasang
   static bool _jalan = false;
+  static bool _ulang = false;
   static String status = 'Belum login';
   static Future<void>? _googleSiap;
 
@@ -327,9 +361,13 @@ class Cloud {
 
   static Future<void> keluar() async {
     if (!siap) return;
+    await sinkronkan(); // dorong perubahan terakhir sebelum keluar
     await _siapkanGoogle();
     await GoogleSignIn.instance.signOut();
     await FirebaseAuth.instance.signOut();
+    // Data akun tidak boleh terlihat mode tamu/pengguna berikutnya
+    // di HP yang sama. Salinan cloud tetap utuh.
+    await Db.kosongkan();
     status = 'Belum login';
   }
 
@@ -348,7 +386,11 @@ class Cloud {
 
   static Future<void> sinkronkan() async {
     final u = pengguna;
-    if (!siap || u == null || _jalan) return;
+    if (!siap || u == null) return;
+    if (_jalan) {
+      _ulang = true; // perubahan saat sinkron tidak hilang
+      return;
+    }
     _jalan = true;
     try {
       final fs = FirebaseFirestore.instance;
@@ -363,7 +405,8 @@ class Cloud {
       // 1) Tarik dari cloud, yang lebih baru menang.
       final snap = await koleksi.get();
       for (final dok in snap.docs) {
-        final jauh = Transaksi.fromCloud(dok.id, dok.data());
+        final jauh = Transaksi.fromCloudAman(dok.id, dok.data());
+        if (jauh == null) continue;
         final dekat = perCloudId[dok.id];
         if (dekat == null) {
           await Db.timpaDariCloud(jauh);
@@ -375,33 +418,34 @@ class Cloud {
         }
       }
 
-      // 2) Dorong lokal yang belum ada / lebih baru ke cloud.
-      final batch = fs.batch();
-      var ada = false;
+      // 2) Dorong lokal yang belum ada / lebih baru, batch
+      // dipecah 400 (batas Firestore 500 operasi per batch).
+      final snapUlang = {for (final d in snap.docs) d.id: d.data()};
+      final dorong = <Transaksi>[];
       for (final t in await Db.semuaMentah()) {
         if (t.cloudId == null) {
-          final ref = koleksi.doc();
-          t.cloudId = ref.id;
+          t.cloudId = koleksi.doc().id;
           if (t.diubahPada == 0) {
             t.diubahPada = DateTime.now().millisecondsSinceEpoch;
           }
           await Db.timpaDariCloud(t);
-          batch.set(ref, t.toCloud());
-          ada = true;
+          dorong.add(t);
+        } else {
+          final jauh = snapUlang[t.cloudId];
+          if (jauh != null &&
+              t.diubahPada >
+                  ((jauh['diubah_pada'] as num?)?.toInt() ?? 0)) {
+            dorong.add(t);
+          }
         }
       }
-      // Baris lokal yang lebih baru dari cloud.
-      final snapUlang = {for (final d in snap.docs) d.id: d.data()};
-      for (final t in await Db.semuaMentah()) {
-        final jauh = snapUlang[t.cloudId];
-        if (jauh != null &&
-            t.diubahPada >
-                ((jauh['diubah_pada'] as num?)?.toInt() ?? 0)) {
+      for (var i = 0; i < dorong.length; i += 400) {
+        final batch = fs.batch();
+        for (final t in dorong.skip(i).take(400)) {
           batch.set(koleksi.doc(t.cloudId), t.toCloud());
-          ada = true;
         }
+        await batch.commit();
       }
-      if (ada) await batch.commit();
 
       // 3) Pengaturan (anggaran/notifikasi/mode gelap).
       final refSet = fs
@@ -425,24 +469,25 @@ class Cloud {
         }
         await Db.simpanPengaturan('pengaturan_cap', '$capJauh',
             keCloud: false);
-      } else {
-        final cap = DateTime.now().millisecondsSinceEpoch;
+      } else if (capLokal > capJauh) {
         await refSet.set({
           'anggaran': await Db.ambilPengaturan('anggaran') ?? '0',
           'notifikasi':
               await Db.ambilPengaturan('notifikasi') ?? '1',
           'mode_gelap':
               await Db.ambilPengaturan('mode_gelap') ?? '0',
-          'diubah_pada': cap,
+          'diubah_pada': capLokal,
         });
-        await Db.simpanPengaturan('pengaturan_cap', '$cap',
-            keCloud: false);
       }
       status = 'Tersinkron ${labelTanggal(DateTime.now())}';
     } catch (e) {
-      status = 'Sinkron gagal, data lokal aman: $e';
+      status = 'Sinkron gagal, data lokal aman. Coba lagi nanti.';
     } finally {
       _jalan = false;
+      if (_ulang) {
+        _ulang = false;
+        unawaited(sinkronkan());
+      }
     }
   }
 }
@@ -2821,7 +2866,7 @@ class Pengaturan extends StatelessWidget {
     for (final t in data.reversed) {
       baris.writeln(
           '${t.tanggal.toIso8601String().substring(0, 10)},${t.jenis},'
-          '"${t.kategori}","${t.catatan.replaceAll('"', '""')}",${t.jumlah}');
+          '"${t.kategori}","${_amanCsv(t.catatan)}",${t.jumlah}');
     }
     final dir = await getApplicationDocumentsDirectory();
     final berkas = File('${dir.path}/laporan-green-wallet.csv');
@@ -2830,6 +2875,14 @@ class Pengaturan extends StatelessWidget {
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text('Laporan tersalin & tersimpan: ${berkas.path}')));
+  }
+
+  String _amanCsv(String s) {
+    final bersih = s.replaceAll('"', '""');
+    // Cegah formula injection saat CSV dibuka di spreadsheet.
+    return RegExp(r'^[=+@\t\r-]').hasMatch(bersih)
+        ? "'$bersih"
+        : bersih;
   }
 
   Future<void> _backup(BuildContext context) async {
@@ -3339,7 +3392,27 @@ HasilScan? _parseQris(String payload) {
     return null;
   }
   final angka = double.tryParse(nominal);
-  if (angka == null || angka <= 0) return null;
+  if (angka == null || angka <= 0 || angka > 1000000000000) {
+    return null;
+  }
+  // Verifikasi CRC16 EMVCo (tag 63) bila ada.
+  final posCrc = payload.lastIndexOf('6304');
+  if (posCrc >= 0 && posCrc + 8 == payload.length) {
+    var crc = 0xFFFF;
+    for (final b in payload.substring(0, posCrc + 4).codeUnits) {
+      crc ^= b << 8;
+      for (var k = 0; k < 8; k++) {
+        crc = (crc & 0x8000) != 0
+            ? ((crc << 1) ^ 0x1021) & 0xFFFF
+            : (crc << 1) & 0xFFFF;
+      }
+    }
+    final harap =
+        crc.toRadixString(16).toUpperCase().padLeft(4, '0');
+    if (payload.substring(posCrc + 4).toUpperCase() != harap) {
+      return null;
+    }
+  }
   return HasilScan()
     ..total = angka.round()
     ..skor = 120

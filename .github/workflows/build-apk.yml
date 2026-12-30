@@ -5,14 +5,17 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: build-green-wallet
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -96,7 +99,12 @@ jobs:
       # Signing stabil dari GitHub Secrets. Tanpa ini tiap build
       # ditandatangani kunci baru: APK tidak bisa update di atas
       # yang lama (data hilang) dan SHA-1 login Google berubah.
-      - name: Signing stabil (bila secret terisi)
+      - name: Signing stabil (wajib)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > android/upload-keystore.jks
@@ -145,12 +153,9 @@ jobs:
                   p.write_text(t)
               print("signing release dari secret aktif")
           PY
-            echo "SHA-1 buat didaftarkan di Firebase Console:"
-            keytool -list -v -keystore android/upload-keystore.jks \
-              -alias "${KEY_ALIAS:-upload}" -storepass "$KEYSTORE_PASSWORD" \
-              | grep -E "SHA1:|SHA-1" || true
           else
-            echo "PERINGATAN: secret KEYSTORE_BASE64 kosong, signing tidak stabil"
+            echo "::error::Secret signing kosong. Build dihentikan agar tidak menghasilkan APK bertanda tangan acak."
+            exit 1
           fi
 
       - name: Matikan lint release (detector crash)
