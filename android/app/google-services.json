@@ -12,7 +12,20 @@
           "package_name": "com.greenwallet.green_wallet"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "409621474974-e7h76eng25a74cmq936bdc4r0c4piu98.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.greenwallet.green_wallet",
+            "certificate_hash": "c82ae7ba072fa8700648e5df1ff6e2a801860698"
+          }
+        },
+        {
+          "client_id": "409621474974-dg1ib4141mlg9br3p68l9avn0fkj5uui.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyBiyCuQrvPsR8pX_FhDi-uSs6E5JIpIlpk"
@@ -20,7 +33,12 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "409621474974-dg1ib4141mlg9br3p68l9avn0fkj5uui.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
         }
       }
     }
