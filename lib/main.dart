@@ -1694,14 +1694,14 @@ class Beranda extends StatelessWidget {
                       color: Colors.white, size: 27),
                 ),
                 const SizedBox(width: 12),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text('Halo, ${Cloud.pengguna?.displayName?.split(' ').first ?? 'Pengguna'}! 👋',
-                          style: TextStyle(
+                          style: const TextStyle(
                               fontSize: 18, fontWeight: FontWeight.bold)),
-                      Text('Semoga harimu menyenangkan',
+                      const Text('Semoga harimu menyenangkan',
                           style: TextStyle(color: Colors.grey, fontSize: 12)),
                     ],
                   ),
