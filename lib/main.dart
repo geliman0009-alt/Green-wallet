@@ -64,6 +64,59 @@ const sumberPemasukan = [
   'Gaji', 'Bonus', 'Jualan', 'Transfer Masuk', 'Lainnya',
 ];
 
+/// Pocket/kategori buatan pengguna, terpisah per jenis transaksi.
+class Pocket {
+  Pocket({this.id, required this.jenis, required this.nama,
+    required this.ikon, required this.warna, this.cloudId,
+    this.diubahPada = 0, this.terhapus = false});
+  int? id;
+  String jenis;
+  String nama;
+  String ikon;
+  int warna;
+  String? cloudId;
+  int diubahPada;
+  bool terhapus;
+  Map<String, Object?> toMap() => {
+        'id': id, 'jenis': jenis, 'nama': nama, 'ikon': ikon,
+        'warna': warna, 'cloud_id': cloudId,
+        'diubah_pada': diubahPada, 'terhapus': terhapus ? 1 : 0,
+      };
+  Map<String, Object?> toCloud() => {
+        'jenis': jenis, 'nama': nama, 'ikon': ikon, 'warna': warna,
+        'diubah_pada': diubahPada, 'terhapus': terhapus,
+      };
+  factory Pocket.fromMap(Map<String, Object?> m) => Pocket(
+        id: m['id'] as int?, jenis: m['jenis'] as String,
+        nama: m['nama'] as String, ikon: m['ikon'] as String,
+        warna: m['warna'] as int, cloudId: m['cloud_id'] as String?,
+        diubahPada: (m['diubah_pada'] as int?) ?? 0,
+        terhapus: ((m['terhapus'] as int?) ?? 0) == 1,
+      );
+  static Pocket? fromCloudAman(String id, Map<String, dynamic> m) {
+    final jenis = m['jenis'], nama = m['nama'], ikon = m['ikon'];
+    final warna = m['warna'];
+    if (!const {'pengeluaran', 'pemasukan'}.contains(jenis) ||
+        nama is! String || nama.trim().isEmpty || nama.length > 40 ||
+        ikon is! String || ikon.isEmpty || ikon.length > 30 ||
+        warna is! num || warna < 0 || warna > 0xFFFFFFFF) return null;
+    return Pocket(jenis: jenis as String, nama: nama.trim(), ikon: ikon,
+        warna: warna.toInt(), cloudId: id,
+        diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
+        terhapus: m['terhapus'] == true);
+  }
+}
+
+/// Cache tampilan agar ikon/warna pocket tampil di semua halaman.
+List<Pocket> pocketCache = [];
+Pocket? cariPocket(String nama, [String? jenis]) {
+  for (final p in pocketCache) {
+    if (!p.terhapus && p.nama == nama &&
+        (jenis == null || p.jenis == jenis)) return p;
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- model
 class Transaksi {
   Transaksi({
@@ -163,7 +216,7 @@ class Db {
     final dir = await getApplicationDocumentsDirectory();
     _db = await openDatabase(
       '${dir.path}/green_wallet.db',
-      version: 3,
+      version: 4,
       onCreate: (db, v) async {
         await db.execute('''
         CREATE TABLE transaksi(
@@ -179,10 +232,20 @@ class Db {
         )''');
         await db.execute(
             'CREATE TABLE pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
+        await db.execute('''CREATE TABLE pocket(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, jenis TEXT NOT NULL,
+          nama TEXT NOT NULL, ikon TEXT NOT NULL, warna INTEGER NOT NULL,
+          cloud_id TEXT, diubah_pada INTEGER NOT NULL DEFAULT 0,
+          terhapus INTEGER NOT NULL DEFAULT 0)''');
       },
       onUpgrade: (db, lama, baru) async {
         await db.execute(
             'CREATE TABLE IF NOT EXISTS pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
+        await db.execute('''CREATE TABLE IF NOT EXISTS pocket(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, jenis TEXT NOT NULL,
+          nama TEXT NOT NULL, ikon TEXT NOT NULL, warna INTEGER NOT NULL,
+          cloud_id TEXT, diubah_pada INTEGER NOT NULL DEFAULT 0,
+          terhapus INTEGER NOT NULL DEFAULT 0)''');
         if (lama < 3) {
           await db.execute(
               'ALTER TABLE transaksi ADD COLUMN cloud_id TEXT');
@@ -254,9 +317,75 @@ class Db {
     }
   }
 
+  static Future<List<Pocket>> pockets(String jenis) async {
+    final d = await db;
+    final rows = await d.query('pocket',
+        where: 'terhapus = 0 AND jenis = ?', whereArgs: [jenis],
+        orderBy: 'nama COLLATE NOCASE');
+    return rows.map(Pocket.fromMap).toList();
+  }
+
+  static Future<void> muatPocketCache() async {
+    final d = await db;
+    final rows = await d.query('pocket', where: 'terhapus = 0');
+    pocketCache = rows.map(Pocket.fromMap).toList();
+  }
+
+  static Future<void> simpanPocket(Pocket p) async {
+    p.diubahPada = DateTime.now().millisecondsSinceEpoch;
+    p.terhapus = false;
+    final d = await db;
+    if (p.id == null) {
+      p.id = await d.insert('pocket', p.toMap());
+    } else {
+      await d.update('pocket', p.toMap(), where: 'id = ?', whereArgs: [p.id]);
+    }
+    await muatPocketCache();
+    unawaited(Cloud.sinkronkan());
+  }
+
+  static Future<void> gantiNamaPocket(
+      String jenis, String lama, String baru) async {
+    if (lama == baru) return;
+    final d = await db;
+    await d.update(
+        'transaksi',
+        {
+          'kategori': baru,
+          'diubah_pada': DateTime.now().millisecondsSinceEpoch,
+        },
+        where: 'jenis = ? AND kategori = ?',
+        whereArgs: [jenis, lama]);
+  }
+
+  static Future<void> hapusPocket(Pocket p) async {
+    final d = await db;
+    await d.update('pocket',
+        {'terhapus': 1, 'diubah_pada': DateTime.now().millisecondsSinceEpoch},
+        where: 'id = ?', whereArgs: [p.id]);
+    await muatPocketCache();
+    unawaited(Cloud.sinkronkan());
+  }
+
+  static Future<List<Pocket>> semuaPocketMentah() async {
+    final d = await db;
+    return (await d.query('pocket')).map(Pocket.fromMap).toList();
+  }
+
+  static Future<void> timpaPocketDariCloud(Pocket p) async {
+    final d = await db;
+    if (p.id == null) {
+      p.id = await d.insert('pocket', p.toMap());
+    } else {
+      await d.update('pocket', p.toMap(), where: 'id = ?', whereArgs: [p.id]);
+    }
+  }
+
   static Future<void> kosongkan() async {
     final d = await db;
     await d.delete('transaksi');
+    await d.delete('pocket');
+    pocketCache = [];
     await d.delete('pengaturan',
         where: 'kunci IN (?, ?, ?, ?, ?)',
         whereArgs: [
@@ -447,7 +576,56 @@ class Cloud {
         await batch.commit();
       }
 
-      // 3) Pengaturan (anggaran/notifikasi/mode gelap).
+      // 3) Pocket kustom.
+      final koleksiPocket =
+          fs.collection('users').doc(u.uid).collection('pocket');
+      final snapPocket = await koleksiPocket.get();
+      final lokalPocket = await Db.semuaPocketMentah();
+      final perPocketId = {
+        for (final p in lokalPocket)
+          if (p.cloudId != null) p.cloudId!: p
+      };
+      for (final dok in snapPocket.docs) {
+        final jauh = Pocket.fromCloudAman(dok.id, dok.data());
+        if (jauh == null) continue;
+        final dekat = perPocketId[dok.id];
+        if (dekat == null) {
+          await Db.timpaPocketDariCloud(jauh);
+          perPocketId[dok.id] = jauh;
+        } else if (jauh.diubahPada > dekat.diubahPada) {
+          jauh.id = dekat.id;
+          await Db.timpaPocketDariCloud(jauh);
+          perPocketId[dok.id] = jauh;
+        }
+      }
+      final jauhPocket = {for (final d in snapPocket.docs) d.id: d.data()};
+      final dorongPocket = <Pocket>[];
+      for (final p in await Db.semuaPocketMentah()) {
+        if (p.cloudId == null) {
+          p.cloudId = koleksiPocket.doc().id;
+          if (p.diubahPada == 0) {
+            p.diubahPada = DateTime.now().millisecondsSinceEpoch;
+          }
+          await Db.timpaPocketDariCloud(p);
+          dorongPocket.add(p);
+        } else if (jauhPocket[p.cloudId] != null &&
+            p.diubahPada >
+                ((jauhPocket[p.cloudId]!['diubah_pada'] as num?)
+                        ?.toInt() ??
+                    0)) {
+          dorongPocket.add(p);
+        }
+      }
+      for (var i = 0; i < dorongPocket.length; i += 400) {
+        final batch = fs.batch();
+        for (final p in dorongPocket.skip(i).take(400)) {
+          batch.set(koleksiPocket.doc(p.cloudId), p.toCloud());
+        }
+        await batch.commit();
+      }
+      await Db.muatPocketCache();
+
+      // 4) Pengaturan (anggaran/notifikasi/mode gelap).
       final refSet = fs
           .collection('users')
           .doc(u.uid)
@@ -1028,8 +1206,103 @@ const _warnaKategori = <String, Color>{
   'Lainnya': Color(0xFF9AA5A1),
 };
 
-IconData ikonKategori(String k) => _ikonKategori[k] ?? Icons.receipt_long;
-Color warnaKategori(String k) => _warnaKategori[k] ?? const Color(0xFF9AA5A1);
+const pilihanIkonPocket = <String, IconData>{
+  'skincare': Icons.face_retouching_natural,
+  'makeup': Icons.brush,
+  'parfum': Icons.spa,
+  'rambut': Icons.content_cut,
+  'fashion': Icons.checkroom,
+  'sepatu': Icons.directions_run,
+  'tas': Icons.shopping_bag,
+  'aksesoris': Icons.watch,
+  'elektronik': Icons.smartphone,
+  'game': Icons.sports_esports,
+  'buku': Icons.menu_book,
+  'belanja': Icons.shopping_cart,
+  'makanan': Icons.restaurant,
+  'kopi': Icons.coffee,
+  'transportasi': Icons.directions_car,
+  'bensin': Icons.local_gas_station,
+  'rumah': Icons.home,
+  'tagihan': Icons.receipt_long,
+  'kesehatan': Icons.medical_services,
+  'olahraga': Icons.fitness_center,
+  'hiburan': Icons.movie,
+  'pendidikan': Icons.school,
+  'kerja': Icons.work,
+  'hadiah': Icons.card_giftcard,
+  'hewan': Icons.pets,
+  'anak': Icons.child_care,
+  'tabungan': Icons.savings,
+  'gaji': Icons.payments,
+  'jualan': Icons.storefront,
+  'lainnya': Icons.more_horiz,
+};
+
+/// Saran ikon otomatis dari nama pocket; pengguna tetap bisa
+/// menggantinya manual sebelum menyimpan.
+String saranIkonPocket(String nama) {
+  final n = nama.toLowerCase();
+  bool ada(List<String> kata) => kata.any(n.contains);
+  if (ada(['skincare', 'skin care', 'wajah', 'serum', 'sunscreen',
+      'moisturizer', 'facial', 'jerawat', 'glowing'])) return 'skincare';
+  if (ada(['makeup', 'make up', 'lipstik', 'bedak', 'foundation',
+      'kosmetik', 'kecantikan'])) return 'makeup';
+  if (ada(['parfum', 'perfume', 'wangi', 'body mist'])) return 'parfum';
+  if (ada(['rambut', 'salon', 'barber', 'hair'])) return 'rambut';
+  if (ada(['sepatu', 'sneaker', 'sandal'])) return 'sepatu';
+  if (ada(['tas', 'dompet', 'backpack', 'ransel'])) return 'tas';
+  if (ada(['jam', 'aksesoris', 'kacamata', 'perhiasan', 'cincin'])) {
+    return 'aksesoris';
+  }
+  if (ada(['baju', 'pakaian', 'fashion', 'outfit', 'celana', 'hijab'])) {
+    return 'fashion';
+  }
+  if (ada(['hp', 'handphone', 'elektronik', 'gadget', 'laptop',
+      'komputer', 'charger'])) return 'elektronik';
+  if (ada(['game', 'gaming', 'top up', 'diamond'])) return 'game';
+  if (ada(['buku', 'novel', 'komik'])) return 'buku';
+  if (ada(['kopi', 'coffee', 'cafe', 'kafe'])) return 'kopi';
+  if (ada(['makan', 'jajan', 'kuliner', 'resto', 'snack'])) return 'makanan';
+  if (ada(['bensin', 'bbm', 'pertamax', 'pertalite'])) return 'bensin';
+  if (ada(['motor', 'mobil', 'transport', 'ojek', 'parkir', 'tol'])) {
+    return 'transportasi';
+  }
+  if (ada(['rumah', 'kos', 'kontrakan', 'sewa'])) return 'rumah';
+  if (ada(['listrik', 'air', 'internet', 'wifi', 'pulsa', 'tagihan',
+      'pln', 'bpjs'])) return 'tagihan';
+  if (ada(['obat', 'dokter', 'kesehatan', 'vitamin', 'rumah sakit'])) {
+    return 'kesehatan';
+  }
+  if (ada(['gym', 'olahraga', 'lari', 'fitness', 'sepeda'])) return 'olahraga';
+  if (ada(['film', 'bioskop', 'musik', 'konser', 'hiburan'])) return 'hiburan';
+  if (ada(['sekolah', 'kuliah', 'kursus', 'pendidikan', 'les'])) {
+    return 'pendidikan';
+  }
+  if (ada(['kucing', 'anjing', 'hewan', 'pet'])) return 'hewan';
+  if (ada(['anak', 'bayi', 'susu', 'popok'])) return 'anak';
+  if (ada(['tabungan', 'nabung', 'investasi', 'emas'])) return 'tabungan';
+  if (ada(['gaji', 'salary', 'bonus', 'thr'])) return 'gaji';
+  if (ada(['jualan', 'usaha', 'bisnis', 'toko'])) return 'jualan';
+  if (ada(['hadiah', 'kado', 'gift'])) return 'hadiah';
+  if (ada(['kerja', 'kantor'])) return 'kerja';
+  if (ada(['belanja', 'shopping', 'shopee', 'tokopedia'])) return 'belanja';
+  return 'lainnya';
+}
+const pilihanWarnaPocket = <Color>[
+  Color(0xFFEC6A7A), Color(0xFFFF9800), Color(0xFFFFC107),
+  Color(0xFF26C281), Color(0xFF00B248), Color(0xFF42A5F5),
+  Color(0xFF5B8DEF), Color(0xFF9B7EDE), Color(0xFFAB47BC),
+  Color(0xFF8D6E63), Color(0xFF78909C), Color(0xFFEF5350),
+];
+IconData ikonKategori(String k, [String? jenis]) =>
+    pilihanIkonPocket[cariPocket(k, jenis)?.ikon] ??
+    _ikonKategori[k] ??
+    Icons.receipt_long;
+Color warnaKategori(String k, [String? jenis]) {
+  final p = cariPocket(k, jenis);
+  return p != null ? Color(p.warna) : (_warnaKategori[k] ?? const Color(0xFF9AA5A1));
+}
 
 String namaKategoriBaru(String? k) {
   switch (k) {
@@ -1514,6 +1787,7 @@ class _KerangkaState extends State<Kerangka> {
   }
 
   Future<void> _muat() async {
+    await Db.muatPocketCache();
     final data = await Db.semua();
     final anggaran = await Db.ambilPengaturan('anggaran');
     final notif = await Db.ambilPengaturan('notifikasi');
@@ -2915,9 +3189,12 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
   late DateTime _tanggal;
   late final TextEditingController _jumlah;
   late final TextEditingController _catatan;
+  List<Pocket> _pocket = [];
 
-  List<String> get _pilihan =>
-      _jenis == 'pemasukan' ? sumberPemasukan : kategoriPengeluaran;
+  List<String> get _pilihan => [
+        ...(_jenis == 'pemasukan' ? sumberPemasukan : kategoriPengeluaran),
+        ..._pocket.where((p) => p.jenis == _jenis).map((p) => p.nama),
+      ];
 
   @override
   void initState() {
@@ -2933,6 +3210,162 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
     _jumlah = TextEditingController(
         text: (a != null && a.jumlah > 0) ? '${a.jumlah}' : '');
     _catatan = TextEditingController(text: a?.catatan ?? '');
+    _muatPocket();
+  }
+
+  Future<void> _muatPocket() async {
+    await Db.muatPocketCache();
+    final semua = [
+      ...await Db.pockets('pengeluaran'),
+      ...await Db.pockets('pemasukan'),
+    ];
+    if (!mounted) return;
+    setState(() {
+      _pocket = semua;
+      final awal = widget.awal;
+      if (awal != null && _pilihan.contains(awal.kategori)) {
+        _kategori = awal.kategori;
+      }
+    });
+  }
+
+  Future<void> _dialogPocket([Pocket? lama]) async {
+    final nama = TextEditingController(text: lama?.nama ?? '');
+    var ikon = lama?.ikon ?? 'lainnya';
+    var ikonManual = lama != null;
+    var warna = lama != null ? Color(lama.warna) : pilihanWarnaPocket.first;
+    final hasil = await showDialog<String>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: Text(lama == null ? 'Tambah Pocket' : 'Edit Pocket'),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(
+                controller: nama,
+                maxLength: 40,
+                textCapitalization: TextCapitalization.words,
+                onChanged: (v) {
+                  if (!ikonManual) {
+                    setDlg(() => ikon = saranIkonPocket(v));
+                  }
+                },
+                decoration: const InputDecoration(
+                    labelText: 'Nama pocket', hintText: 'Contoh: Skincare'),
+              ),
+              if (!ikonManual && nama.text.trim().isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text('Ikon disarankan otomatis dari nama pocket.',
+                        style: Theme.of(ctx).textTheme.bodySmall),
+                  ),
+                ),
+              const SizedBox(height: 12),
+              Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Ikon',
+                      style: Theme.of(ctx).textTheme.titleSmall)),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: pilihanIkonPocket.entries
+                    .map((e) => ChoiceChip(
+                          label: Icon(e.value, size: 20),
+                          selected: ikon == e.key,
+                          onSelected: (_) => setDlg(() {
+                            ikon = e.key;
+                            ikonManual = true;
+                          }),
+                        ))
+                    .toList(),
+              ),
+              const SizedBox(height: 12),
+              Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text('Warna',
+                      style: Theme.of(ctx).textTheme.titleSmall)),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                children: pilihanWarnaPocket
+                    .map((c) => GestureDetector(
+                          onTap: () => setDlg(() => warna = c),
+                          child: Container(
+                            width: 38,
+                            height: 38,
+                            decoration: BoxDecoration(
+                              color: c,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                  color: warna == c
+                                      ? _hijauGelap
+                                      : Colors.transparent,
+                                  width: 3),
+                            ),
+                            child: warna == c
+                                ? const Icon(Icons.check,
+                                    color: Colors.white, size: 20)
+                                : null,
+                          ),
+                        ))
+                    .toList(),
+              ),
+            ]),
+          ),
+          actions: [
+            if (lama != null)
+              TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'hapus'),
+                  child: const Text('Hapus',
+                      style: TextStyle(color: _merah))),
+            TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Batal')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'simpan'),
+                child: const Text('Simpan')),
+          ],
+        ),
+      ),
+    );
+    if (hasil == null || !mounted) return;
+    if (hasil == 'hapus' && lama != null) {
+      await Db.hapusPocket(lama);
+      if (!mounted) return;
+      setState(() {
+        if (_kategori == lama.nama) _kategori = _pilihan.first;
+      });
+      await _muatPocket();
+      return;
+    }
+    final bersih = nama.text.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (bersih.isEmpty) return;
+    final bentrok = _pilihan.any((k) =>
+        k.toLowerCase() == bersih.toLowerCase() &&
+        k.toLowerCase() != lama?.nama.toLowerCase());
+    if (bentrok) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content: Text('Nama pocket sudah ada di jenis ini.')));
+      return;
+    }
+    final namaLama = lama?.nama;
+    final p = lama ??
+        Pocket(jenis: _jenis, nama: bersih, ikon: ikon, warna: warna.toARGB32());
+    p
+      ..jenis = _jenis
+      ..nama = bersih
+      ..ikon = ikon
+      ..warna = warna.toARGB32();
+    await Db.simpanPocket(p);
+    if (namaLama != null) {
+      await Db.gantiNamaPocket(_jenis, namaLama, bersih);
+    }
+    if (!mounted) return;
+    setState(() => _kategori = bersih);
+    await _muatPocket();
+    if (mounted) setState(() => _kategori = bersih);
   }
 
   @override
@@ -3055,13 +3488,37 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                   crossAxisSpacing: 10,
                   childAspectRatio: 0.92,
                 ),
-                itemCount: _pilihan.length,
+                itemCount: _pilihan.length + 1,
                 itemBuilder: (_, i) {
+                  if (i == _pilihan.length) {
+                    return GestureDetector(
+                      onTap: () => _dialogPocket(),
+                      child: Column(children: [
+                        Container(
+                          width: 62,
+                          height: 62,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(color: _hijau, width: 2),
+                          ),
+                          child: const Icon(Icons.add, color: _hijau, size: 30),
+                        ),
+                        const SizedBox(height: 7),
+                        const Text('Tambah Pocket',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 12)),
+                      ]),
+                    );
+                  }
                   final k = _pilihan[i];
                   final aktif = _kategori == k;
-                  final warna = warnaKategori(k);
+                  final warna = warnaKategori(k, _jenis);
+                  final pocketSaya = cariPocket(k, _jenis);
                   return GestureDetector(
                     onTap: () => setState(() => _kategori = k),
+                    onLongPress: pocketSaya == null
+                        ? null
+                        : () => _dialogPocket(pocketSaya),
                     child: AnimatedScale(
                       scale: aktif ? 1.06 : 1.0,
                       duration: const Duration(milliseconds: 220),
@@ -3081,7 +3538,7 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                                 width: 2.4,
                               ),
                             ),
-                            child: Icon(ikonKategori(k),
+                            child: Icon(ikonKategori(k, _jenis),
                                 color: warna, size: 29),
                           ),
                           const SizedBox(height: 7),
