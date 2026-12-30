@@ -3,12 +3,13 @@
 // Paket: sqflite, path_provider, intl, image_picker,
 //        google_mlkit_text_recognition,
 //        firebase_core, firebase_auth, google_sign_in,
-//        cloud_firestore
+//        cloud_firestore, google_mlkit_barcode_scanning
 // Login Google (Gmail) + sinkron cloud per akun (Firestore
 // users/{uid}/...). Data lokal SQLite tetap cache offline.
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
 
@@ -17,6 +18,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:google_sign_in/google_sign_in.dart';
+import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
@@ -277,23 +279,46 @@ class Cloud {
   static bool siap = true; // false bila Firebase belum terpasang
   static bool _jalan = false;
   static String status = 'Belum login';
-  static final _google = GoogleSignIn();
+  static Future<void>? _googleSiap;
 
   static User? get pengguna =>
       siap ? FirebaseAuth.instance.currentUser : null;
+
+  /// google_sign_in 7.x: singleton + initialize() tepat sekali
+  /// sebelum authenticate()/signOut(). serverClientId diambil
+  /// otomatis dari oauth_client client_type 3 di
+  /// google-services.json oleh plugin google-services.
+  static Future<void> _siapkanGoogle() {
+    return _googleSiap ??= GoogleSignIn.instance.initialize().catchError(
+      (Object e) {
+        _googleSiap = null; // izinkan coba lagi bila gagal sesaat
+        throw e;
+      },
+    );
+  }
 
   static Future<User?> masukGoogle() async {
     if (!siap) {
       throw StateError(
           'Firebase belum terpasang (google-services.json belum ada).');
     }
-    final akun = await _google.signIn();
-    if (akun == null) return null; // pengguna membatalkan
-    final auth = await akun.authentication;
-    final kredensial = GoogleAuthProvider.credential(
-      accessToken: auth.accessToken,
-      idToken: auth.idToken,
-    );
+    await _siapkanGoogle();
+    final GoogleSignInAccount akun;
+    try {
+      akun = await GoogleSignIn.instance.authenticate();
+    } on GoogleSignInException catch (e) {
+      if (e.code == GoogleSignInExceptionCode.canceled) {
+        return null; // pengguna membatalkan
+      }
+      rethrow;
+    }
+    final idToken = akun.authentication.idToken;
+    if (idToken == null) {
+      throw StateError(
+          'Login Google tidak memberi ID token. Cek SHA-1 dan '
+          'google-services.json terbaru di Firebase.');
+    }
+    final kredensial = GoogleAuthProvider.credential(idToken: idToken);
     final hasil =
         await FirebaseAuth.instance.signInWithCredential(kredensial);
     await _siapkanAkun(hasil.user!);
@@ -302,7 +327,8 @@ class Cloud {
 
   static Future<void> keluar() async {
     if (!siap) return;
-    await _google.signOut();
+    await _siapkanGoogle();
+    await GoogleSignIn.instance.signOut();
     await FirebaseAuth.instance.signOut();
     status = 'Belum login';
   }
@@ -427,6 +453,8 @@ class Cloud {
 /// Hasil hanya usulan — pengguna konfirmasi di formulir sebelum simpan.
 class HasilScan {
   int total = 0;
+  int skor = 0;
+  String metode = '';
   DateTime? tanggal;
   String toko = '';
   String? kategori;
@@ -474,6 +502,9 @@ class StrukParser {
     'jumlahbayar', 'jumlahpembayaran', 'totaltransfer',
     'jumlahtagihan', 'amountdue', 'balancedue', 'totaldue',
     'harusdibayar', 'yangharusdibayar', 'totalyangdibayar',
+    'totalakhir', 'nominaltransaksi', 'nilaitransaksi',
+    'nominalpembayaran', 'jumlahyangdibayar', 'bayarsebesar',
+    'dibayarsebesar', 'pembayaransebesar', 'totalqris',
   ];
 
   static const _totalBukanBayar = [
@@ -488,7 +519,9 @@ class StrukParser {
       .replaceAll('tota1', 'total')
       .replaceAll('totai', 'total')
       .replaceAll('jum1ah', 'jumlah')
-      .replaceAll('nomina1', 'nominal');
+      .replaceAll('nomina1', 'nominal')
+      .replaceAll('tota|', 'total')
+      .replaceAll('bayar:', 'bayar');
 
   static String _rapat(String s) => s.replaceAll(RegExp(r'[^a-z]'), '');
 
@@ -523,6 +556,17 @@ class StrukParser {
     if (r.contains('subtotal')) return 50;
     if (low.contains('tagihan')) return 85;
     if (low.contains('nominal')) return 85;
+    if ((low.contains('pembayaran') || low.contains('dibayar') ||
+            low.contains('bayar')) &&
+        !low.contains('tunai') &&
+        !low.contains('kembali') &&
+        !low.contains('kembalian')) {
+      return 88;
+    }
+    if (low.contains('qris') || low.contains('debit') ||
+        low.contains('e-wallet') || low.contains('ewallet')) {
+      return 82;
+    }
     if (low.contains('jumlah') &&
         !low.contains('item') &&
         !low.contains('barang')) {
@@ -576,7 +620,11 @@ class StrukParser {
     }
     final out = <(int, int)>[];
     for (final m in _angka.allMatches(s)) {
-      final adaRp = m.group(1) != null;
+      final sesudah = s.substring(
+          m.end, m.end + 6 > s.length ? s.length : m.end + 6);
+      final adaRp = m.group(1) != null ||
+          RegExp(r'^\s*(rp\.?|idr)\b', caseSensitive: false)
+              .hasMatch(sesudah);
       final mentah = m.group(2)!;
       final berformat = mentah.contains('.') || mentah.contains(',');
       final digit = mentah.replaceAll(RegExp(r'[^0-9]'), '');
@@ -711,7 +759,7 @@ class StrukParser {
     return 0;
   }
 
-  static int _tebakTotal(List<String> baris) {
+  static (int, int) _tebakTotal(List<String> baris) {
     var terbaik = 0;
     var skorTerbaik = 0;
     var adaLabelSebelumnya = false;
@@ -738,7 +786,21 @@ class StrukParser {
         terbaik = v;
       }
     }
-    if (terbaik > 0) return terbaik;
+    if (terbaik > 0) {
+      // Validasi aritmetika: subtotal - diskon = total final.
+      final semua = <int>[];
+      for (final b in baris) {
+        semua.addAll(_angkaDiBaris(b, true).map((a) => a.$1));
+      }
+      for (final a in semua) {
+        for (final d in semua) {
+          if (a - d == terbaik && a > terbaik) {
+            return (terbaik, skorTerbaik + 12);
+          }
+        }
+      }
+      return (terbaik, skorTerbaik);
+    }
     // Tanpa label total: angka uang terbesar yang masuk akal;
     // di bawah Rp1.000 hampir pasti potongan angka, kosongkan.
     var terbesar = 0;
@@ -750,7 +812,7 @@ class StrukParser {
         if (a.$1 > terbesar && a.$1 <= 50000000) terbesar = a.$1;
       }
     }
-    return terbesar >= 1000 ? terbesar : 0;
+    return terbesar >= 1000 ? (terbesar, 35) : (0, 0);
   }
 
   static DateTime? _tebakTanggal(String teks) {
@@ -862,7 +924,10 @@ class StrukParser {
         .toList();
     if (baris.isEmpty) return h;
     h.toko = _tebakToko(baris);
-    h.total = _tebakTotal(baris);
+    final tebakan = _tebakTotal(baris);
+    h.total = tebakan.$1;
+    h.skor = tebakan.$2;
+    h.metode = h.total > 0 ? 'OCR struk' : '';
     h.tanggal = _tebakTanggal(teks);
     h.kategori = _tebakKategori(teks.toLowerCase());
     return h;
@@ -3137,6 +3202,15 @@ Future<Transaksi?> scanStruk(BuildContext context) async {
   }
   if (!context.mounted) return null;
   Navigator.pop(context);
+  if (hasil.total <= 0) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+            'Nominal belum terbaca. Foto lebih dekat, struk memenuhi layar, bagian Total terlihat, lalu coba lagi atau isi manual.'),
+        duration: Duration(seconds: 5),
+      ),
+    );
+  }
 
   return Transaksi(
     jenis: 'pengeluaran',
@@ -3147,23 +3221,209 @@ Future<Transaksi?> scanStruk(BuildContext context) async {
   );
 }
 
-Future<HasilScan> _ocrStruk(File berkas) async {
-  final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
-  try {
-    final r = await recognizer
-        .processImage(InputImage.fromFilePath(berkas.path));
-    final baris = <(double, double, String)>[];
-    for (final blok in r.blocks) {
-      for (final l in blok.lines) {
-        baris.add((l.boundingBox.top, l.boundingBox.left, l.text));
+/// Satu baris OCR beserta kotak posisinya.
+class _BarisOcr {
+  _BarisOcr(this.teks, this.kotak);
+  final String teks;
+  final Rect kotak;
+  double get tengahY => kotak.top + kotak.height / 2;
+}
+
+/// Susun ulang baris OCR menurut geometri: label dan angka yang
+/// sebaris (tengah vertikal berdekatan) digabung kiri-ke-kanan.
+/// Tanpa ini urutan kolom label/angka bisa acak dan total hilang.
+String _susunBarisOcr(List<_BarisOcr> baris) {
+  if (baris.isEmpty) return '';
+  final urut = [...baris]..sort((a, b) => a.tengahY.compareTo(b.tengahY));
+  final kelompok = <List<_BarisOcr>>[];
+  for (final b in urut) {
+    var masuk = false;
+    if (kelompok.isNotEmpty) {
+      final acuan = kelompok.last.first;
+      final toleransi = math.max(acuan.kotak.height, b.kotak.height) * 0.6;
+      if ((b.tengahY - acuan.tengahY).abs() <= toleransi) {
+        kelompok.last.add(b);
+        masuk = true;
       }
     }
-    baris.sort((a, b) {
-      final dy = a.$1.compareTo(b.$1);
-      return dy != 0 ? dy : a.$2.compareTo(b.$2);
-    });
-    return StrukParser.parse(baris.map((b) => b.$3).join('\n'));
+    if (!masuk) kelompok.add([b]);
+  }
+  return kelompok.map((g) {
+    g.sort((a, b) => a.kotak.left.compareTo(b.kotak.left));
+    return g.map((b) => b.teks).join(' ');
+  }).join('\n');
+}
+
+Future<String> _ocrSatuGambar(
+    TextRecognizer recognizer, String path) async {
+  final r = await recognizer.processImage(InputImage.fromFilePath(path));
+  final baris = <_BarisOcr>[];
+  for (final blok in r.blocks) {
+    for (final l in blok.lines) {
+      if (l.text.trim().isNotEmpty) baris.add(_BarisOcr(l.text, l.boundingBox));
+    }
+  }
+  return _susunBarisOcr(baris);
+}
+
+/// Varian gambar untuk pass tambahan: potong bagian bawah struk
+/// (tempat Sub Total/Discount/Total), perbesar, grayscale kontras.
+/// Mekanisme umum pra-proses OCR; kode ditulis sendiri.
+Future<List<File>> _varianBawahStruk(File berkas) async {
+  final hasil = <File>[];
+  try {
+    final bytes = await berkas.readAsBytes();
+    final codec = await ui.instantiateImageCodec(bytes);
+    final frame = await codec.getNextFrame();
+    final gambar = frame.image;
+    final dir = await getTemporaryDirectory();
+    for (final fraksi in [0.55, 0.38]) {
+      final atas = gambar.height * (1 - fraksi);
+      final tinggiPotong = gambar.height * fraksi;
+      final skala = math.min(2200 / gambar.width, 2.0);
+      final lebarBaru = (gambar.width * skala).round();
+      final tinggiBaru = (tinggiPotong * skala).round();
+      if (lebarBaru < 200 || tinggiBaru < 100) continue;
+      final perekam = ui.PictureRecorder();
+      final kanvas = Canvas(perekam);
+      final cat = Paint()
+        ..filterQuality = FilterQuality.high
+        ..colorFilter = const ColorFilter.matrix(<double>[
+          0.299, 0.587, 0.114, 0, -28, //
+          0.299, 0.587, 0.114, 0, -28, //
+          0.299, 0.587, 0.114, 0, -28, //
+          0, 0, 0, 1, 0,
+        ]);
+      kanvas.drawImageRect(
+        gambar,
+        Rect.fromLTWH(0, atas, gambar.width.toDouble(), tinggiPotong),
+        Rect.fromLTWH(0, 0, lebarBaru.toDouble(), tinggiBaru.toDouble()),
+        cat,
+      );
+      final potong =
+          await perekam.endRecording().toImage(lebarBaru, tinggiBaru);
+      final data = await potong.toByteData(format: ui.ImageByteFormat.png);
+      if (data == null) continue;
+      final f = File(
+          '${dir.path}/gw_struk_${(fraksi * 100).round()}_${DateTime.now().microsecondsSinceEpoch}.png');
+      await f.writeAsBytes(data.buffer.asUint8List(), flush: true);
+      hasil.add(f);
+    }
+    gambar.dispose();
+  } catch (_) {
+    // Varian gagal tidak fatal: pass gambar asli tetap jalan.
+  }
+  return hasil;
+}
+
+/// QRIS dinamis menyimpan nominal di tag EMVCo 54 dan nama
+/// merchant di tag 59 (mata uang tag 53 = 360 untuk IDR).
+/// QRIS statis tidak punya tag 54 -> nominal memang tidak ada
+/// di barcode, harus dari OCR struk / isi manual.
+HasilScan? _parseQris(String payload) {
+  if (!payload.startsWith('000201')) return null;
+  var i = 0;
+  String? nominal, merchant, mataUang;
+  while (i + 4 <= payload.length) {
+    final tag = payload.substring(i, i + 2);
+    final panjang = int.tryParse(payload.substring(i + 2, i + 4));
+    if (panjang == null || i + 4 + panjang > payload.length) return null;
+    final nilai = payload.substring(i + 4, i + 4 + panjang);
+    if (tag == '54') nominal = nilai;
+    if (tag == '59') merchant = nilai;
+    if (tag == '53') mataUang = nilai;
+    if (tag == '63') break;
+    i += 4 + panjang;
+  }
+  if (nominal == null || (mataUang != null && mataUang != '360')) {
+    return null;
+  }
+  final angka = double.tryParse(nominal);
+  if (angka == null || angka <= 0) return null;
+  return HasilScan()
+    ..total = angka.round()
+    ..skor = 120
+    ..metode = 'QRIS dinamis'
+    ..toko = merchant ?? '';
+}
+
+Future<HasilScan?> _scanBarcodeNominal(File berkas) async {
+  final scanner = BarcodeScanner(formats: [BarcodeFormat.qrCode]);
+  try {
+    final kode =
+        await scanner.processImage(InputImage.fromFilePath(berkas.path));
+    for (final k in kode) {
+      final mentah = k.rawValue;
+      if (mentah == null) continue;
+      final qris = _parseQris(mentah.trim());
+      if (qris != null) return qris;
+    }
+  } catch (_) {
+    // Barcode tidak terbaca: lanjut OCR.
+  } finally {
+    await scanner.close();
+  }
+  return null;
+}
+
+/// Auto-detect nominal berlapis:
+/// 1) QRIS dinamis (nominal persis dari tag 54).
+/// 2) OCR gambar asli dengan rekonstruksi baris geometri.
+/// 3) OCR crop bawah diperbesar + kontras (2 pass), konsensus
+///    antar-pass menaikkan skor kandidat yang sama.
+Future<HasilScan> _ocrStruk(File berkas) async {
+  final dariQris = await _scanBarcodeNominal(berkas);
+  final recognizer = TextRecognizer(script: TextRecognitionScript.latin);
+  final varian = <File>[];
+  try {
+    final kandidat = <HasilScan>[];
+    final teksAsli = await _ocrSatuGambar(recognizer, berkas.path);
+    kandidat.add(StrukParser.parse(teksAsli));
+    // Pass tambahan hanya bila pass asli belum yakin.
+    if (kandidat.first.skor < 100) {
+      varian.addAll(await _varianBawahStruk(berkas));
+      for (final f in varian) {
+        final teks = await _ocrSatuGambar(recognizer, f.path);
+        if (teks.trim().isNotEmpty) kandidat.add(StrukParser.parse(teks));
+      }
+    }
+    // Konsensus: total yang muncul di >1 pass lebih dipercaya.
+    final hitung = <int, int>{};
+    for (final k in kandidat) {
+      if (k.total > 0) hitung[k.total] = (hitung[k.total] ?? 0) + 1;
+    }
+    HasilScan? terbaik;
+    var skorTerbaik = -1;
+    for (final k in kandidat) {
+      if (k.total <= 0) continue;
+      final skor = k.skor + ((hitung[k.total] ?? 1) - 1) * 15;
+      if (skor > skorTerbaik) {
+        skorTerbaik = skor;
+        terbaik = k;
+      }
+    }
+    final dasar = kandidat.first;
+    if (dariQris != null) {
+      dariQris
+        ..tanggal = dasar.tanggal
+        ..kategori = dasar.kategori;
+      if (dariQris.toko.isEmpty) dariQris.toko = dasar.toko;
+      return dariQris;
+    }
+    if (terbaik == null) return dasar;
+    terbaik
+      ..skor = skorTerbaik
+      ..metode = 'OCR struk';
+    if (terbaik.toko.isEmpty) terbaik.toko = dasar.toko;
+    terbaik.tanggal ??= dasar.tanggal;
+    terbaik.kategori ??= dasar.kategori;
+    return terbaik;
   } finally {
     await recognizer.close();
+    for (final f in varian) {
+      try {
+        await f.delete();
+      } catch (_) {}
+    }
   }
 }

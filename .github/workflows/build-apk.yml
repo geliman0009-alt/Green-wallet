@@ -33,8 +33,8 @@ jobs:
       # pubspec di repo tidak perlu diubah manual dari HP.
       - name: Tambah paket Firebase (login Google + Firestore)
         run: |
-          flutter pub add firebase_core firebase_auth google_sign_in cloud_firestore
-          flutter pub add --dev flutter_launcher_icons
+          flutter pub add 'firebase_core:^5.3.0' 'firebase_auth:^7.2.0' 'google_sign_in:^7.2.0' 'cloud_firestore:^7.3.0' 'google_mlkit_barcode_scanning:^1.0.3'
+          flutter pub add --dev 'flutter_launcher_icons:^0.14.4'
 
       # Ikon dompet hijau: upload gambarnya sebagai icon.png di root repo.
       - name: Pasang ikon dompet hijau
@@ -106,7 +106,12 @@ jobs:
       - name: Signing stabil (bila secret terisi)
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > android/upload-keystore.jks
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > android/upload-keystore.jks
+            if ! keytool -list -keystore android/upload-keystore.jks \
+                -alias "${KEY_ALIAS:-upload}" -storepass "$KEYSTORE_PASSWORD" >/dev/null 2>&1; then
+              echo "::error::Secret signing tidak cocok: cek KEYSTORE_BASE64, KEYSTORE_PASSWORD, dan KEY_ALIAS (nilai tidak ditampilkan)."
+              exit 1
+            fi
             cat > android/key.properties <<EOF
           storePassword=$KEYSTORE_PASSWORD
           keyPassword=$KEY_PASSWORD
@@ -197,6 +202,23 @@ jobs:
               p.write_text(teks_baru)
               print(f"lint release dimatikan di {p}")
           PY
+
+      # FlutterFire 5.x mensyaratkan Android minSdk 24.
+      - name: Pastikan minSdk minimal 24
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("android/app/build.gradle.kts")
+          t = p.read_text()
+          t = t.replace(
+              "minSdk = flutter.minSdkVersion",
+              "minSdk = maxOf(flutter.minSdkVersion, 24)")
+          p.write_text(t)
+          print("minSdk minimal 24 dipastikan")
+          PY
+
+      - name: Analisis Dart (error saja yang menggagalkan)
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/main.dart
 
       - name: Build APK (arm64, tanpa shrink)
         run: flutter build apk --release --no-shrink --target-platform android-arm64
