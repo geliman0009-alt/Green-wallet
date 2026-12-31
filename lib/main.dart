@@ -7,8 +7,10 @@
 // Login Google (Gmail) + sinkron cloud per akun (Firestore
 // users/{uid}/...). Data lokal SQLite tetap cache offline.
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/services.dart';
@@ -566,7 +568,10 @@ class Db {
           'notifikasi',
           'mode_gelap',
           'pengaturan_cap',
-          'pemilik_uid'
+          'pemilik_uid',
+          'foto_profil_base64',
+          'foto_profil_cap',
+          'foto_profil_terhapus'
         ]);
   }
 
@@ -583,6 +588,33 @@ class Db {
         where: 'kunci = ?', whereArgs: [kunci], limit: 1);
     if (rows.isEmpty) return null;
     return rows.first['nilai'] as String?;
+  }
+
+  /// Foto profil disimpan sebagai JPEG/PNG kecil base64 di tabel
+  /// pengaturan. Guest bisa memakai; saat login pertama foto lokal
+  /// diklaim akun itu, lalu disinkron ke profil cloud miliknya.
+  static Future<({String base64, int cap, bool terhapus})>
+      ambilFotoProfil() async {
+    return (
+      base64: await ambilPengaturan('foto_profil_base64') ?? '',
+      cap: int.tryParse(await ambilPengaturan('foto_profil_cap') ?? '') ?? 0,
+      terhapus: await ambilPengaturan('foto_profil_terhapus') == '1',
+    );
+  }
+
+  static Future<void> simpanFotoProfil({
+    required String base64,
+    required int cap,
+    required bool terhapus,
+    bool keCloud = true,
+  }) async {
+    await simpanPengaturan('foto_profil_base64', terhapus ? '' : base64,
+        keCloud: false);
+    await simpanPengaturan('foto_profil_cap', '$cap', keCloud: false);
+    await simpanPengaturan(
+        'foto_profil_terhapus', terhapus ? '1' : '0',
+        keCloud: false);
+    if (keCloud) unawaited(Cloud.sinkronkan());
   }
 
   static Future<void> simpanPengaturan(String kunci, String nilai,
@@ -836,6 +868,35 @@ class Cloud {
           'mode_gelap':
               await Db.ambilPengaturan('mode_gelap') ?? '0',
           'diubah_pada': capLokal,
+        });
+      }
+      // 5) Foto profil di dokumen terpisah supaya tidak tertimpa
+      // sinkron pengaturan. Yang cap-nya lebih baru menang;
+      // hapus memakai tombstone agar tidak hidup lagi dari cloud.
+      final refProfil = fs
+          .collection('users')
+          .doc(u.uid)
+          .collection('profil')
+          .doc('utama');
+      final profilSnap = await refProfil.get();
+      final lokalProfil = await Db.ambilFotoProfil();
+      final dataProfil = profilSnap.data();
+      final capProfilJauh =
+          (dataProfil?['diubah_pada'] as num?)?.toInt() ?? 0;
+      if (profilSnap.exists && capProfilJauh > lokalProfil.cap) {
+        final fotoJauh = dataProfil?['foto_base64'];
+        final terhapusJauh = dataProfil?['terhapus'] == true;
+        await Db.simpanFotoProfil(
+          base64: !terhapusJauh && fotoJauh is String ? fotoJauh : '',
+          cap: capProfilJauh,
+          terhapus: terhapusJauh,
+          keCloud: false,
+        );
+      } else if (lokalProfil.cap > capProfilJauh) {
+        await refProfil.set({
+          'foto_base64': lokalProfil.terhapus ? '' : lokalProfil.base64,
+          'diubah_pada': lokalProfil.cap,
+          'terhapus': lokalProfil.terhapus,
         });
       }
       status = 'Tersinkron ${labelTanggal(DateTime.now())}';
@@ -2040,6 +2101,7 @@ class _KerangkaState extends State<Kerangka> {
   DateTime _bulan = DateTime(DateTime.now().year, DateTime.now().month);
   int _anggaran = 0;
   bool _notifikasi = true;
+  Uint8List? _fotoProfil;
 
   @override
   void initState() {
@@ -2056,11 +2118,13 @@ class _KerangkaState extends State<Kerangka> {
     final data = await Db.semua();
     final anggaran = await Db.ambilPengaturan('anggaran');
     final notif = await Db.ambilPengaturan('notifikasi');
+    final foto = await Db.ambilFotoProfil();
     if (!mounted) return;
     setState(() {
       _semua = data;
       _anggaran = int.tryParse(anggaran ?? '') ?? 0;
       _notifikasi = notif != '0';
+      _fotoProfil = foto.terhapus ? null : decodeFotoProfil(foto.base64);
       _memuat = false;
     });
   }
@@ -2092,6 +2156,15 @@ class _KerangkaState extends State<Kerangka> {
         () => _bulan = DateTime(_bulan.year, _bulan.month + delta));
   }
 
+  Future<void> _ubahFotoProfil(Uint8List? bytes) async {
+    setState(() => _fotoProfil = bytes);
+    await Db.simpanFotoProfil(
+      base64: bytes == null ? '' : base64Encode(bytes),
+      cap: DateTime.now().millisecondsSinceEpoch,
+      terhapus: bytes == null,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final halaman = <Widget>[
@@ -2105,6 +2178,8 @@ class _KerangkaState extends State<Kerangka> {
         bukaTransaksi: (t) => _bukaTambah(awal: t),
         lihatSemua: () => setState(() => _tab = 1),
         lihatDiagram: () => setState(() => _tab = 2),
+        fotoProfil: _fotoProfil,
+        bukaPengaturan: () => setState(() => _tab = 3),
         bukaDetail: (masuk) => Navigator.push(
           context,
           ruteHalus(DetailKategori(
@@ -2137,6 +2212,9 @@ class _KerangkaState extends State<Kerangka> {
         },
         data: _semua,
         keluar: widget.keluar,
+        fotoProfil: _fotoProfil,
+        ubahFotoProfil: _ubahFotoProfil,
+        muatUlang: _muat,
       ),
     ];
 
@@ -2239,6 +2317,8 @@ class Beranda extends StatelessWidget {
     required this.lihatSemua,
     required this.lihatDiagram,
     required this.bukaDetail,
+    required this.fotoProfil,
+    required this.bukaPengaturan,
   });
   final DateTime bulan;
   final List<Transaksi> data;
@@ -2250,6 +2330,8 @@ class Beranda extends StatelessWidget {
   final VoidCallback lihatSemua;
   final VoidCallback lihatDiagram;
   final ValueChanged<bool> bukaDetail;
+  final Uint8List? fotoProfil;
+  final VoidCallback bukaPengaturan;
 
   @override
   Widget build(BuildContext context) {
@@ -2269,13 +2351,10 @@ class Beranda extends StatelessWidget {
             indeks: 0,
             child: Row(
               children: [
-                Container(
-                  width: 50,
-                  height: 50,
-                  decoration: const BoxDecoration(
-                      gradient: _gradienHijau, shape: BoxShape.circle),
-                  child: const Icon(Icons.account_balance_wallet,
-                      color: Colors.white, size: 27),
+                AvatarProfil(
+                  bytes: fotoProfil,
+                  radius: 25,
+                  onTap: bukaPengaturan,
                 ),
                 const SizedBox(width: 12),
                 Expanded(
@@ -3187,6 +3266,131 @@ class _DonutPainter extends CustomPainter {
       lama.progres != progres || lama.total != total;
 }
 
+
+// ------------------------------------------------------------- foto profil
+/// Batas hasil kompres: cukup tajam untuk avatar, tetap ringan
+/// untuk SQLite/Firestore (base64 sekitar <=200 ribu karakter).
+const _maksByteFotoProfil = 150 * 1024;
+
+Uint8List? decodeFotoProfil(String base64) {
+  if (base64.isEmpty || base64.length > 220000) return null;
+  try {
+    final bytes = base64Decode(base64);
+    return bytes.length <= _maksByteFotoProfil ? bytes : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Potong tengah jadi persegi lalu kecilkan bertahap sampai ringan.
+/// Memakai decoder bawaan Flutter, tanpa paket/dependensi baru.
+Future<Uint8List?> kompresFotoProfil(Uint8List sumber) async {
+  final codec = await ui.instantiateImageCodec(sumber);
+  final frame = await codec.getNextFrame();
+  final gambar = frame.image;
+  try {
+    final sisiSumber = math.min(gambar.width, gambar.height).toDouble();
+    final sumberRect = Rect.fromLTWH(
+      (gambar.width - sisiSumber) / 2,
+      (gambar.height - sisiSumber) / 2,
+      sisiSumber,
+      sisiSumber,
+    );
+    for (final sisi in [320, 256, 224, 192, 160, 128]) {
+      final perekam = ui.PictureRecorder();
+      final kanvas = Canvas(perekam);
+      kanvas.drawImageRect(
+        gambar,
+        sumberRect,
+        Rect.fromLTWH(0, 0, sisi.toDouble(), sisi.toDouble()),
+        Paint()..filterQuality = FilterQuality.high,
+      );
+      final hasilGambar =
+          await perekam.endRecording().toImage(sisi, sisi);
+      final data =
+          await hasilGambar.toByteData(format: ui.ImageByteFormat.png);
+      hasilGambar.dispose();
+      final bytes = data?.buffer.asUint8List();
+      if (bytes != null && bytes.length <= _maksByteFotoProfil) {
+        return bytes;
+      }
+    }
+    return null;
+  } finally {
+    gambar.dispose();
+    codec.dispose();
+  }
+}
+
+class AvatarProfil extends StatelessWidget {
+  const AvatarProfil({
+    super.key,
+    required this.bytes,
+    required this.radius,
+    this.onTap,
+    this.tampilBadgeKamera = false,
+  });
+  final Uint8List? bytes;
+  final double radius;
+  final VoidCallback? onTap;
+  final bool tampilBadgeKamera;
+
+  @override
+  Widget build(BuildContext context) {
+    final avatar = Container(
+      width: radius * 2,
+      height: radius * 2,
+      decoration: const BoxDecoration(
+          gradient: _gradienHijau, shape: BoxShape.circle),
+      clipBehavior: Clip.antiAlias,
+      child: bytes == null
+          ? Icon(Icons.account_balance_wallet,
+              color: Colors.white, size: radius * 1.08)
+          : Image.memory(
+              bytes!,
+              fit: BoxFit.cover,
+              errorBuilder: (_, __, ___) => Icon(
+                  Icons.account_balance_wallet,
+                  color: Colors.white,
+                  size: radius * 1.08),
+            ),
+    );
+    final isi = tampilBadgeKamera
+        ? Stack(
+            clipBehavior: Clip.none,
+            children: [
+              avatar,
+              Positioned(
+                right: -2,
+                bottom: -2,
+                child: Container(
+                  padding: const EdgeInsets.all(5),
+                  decoration: BoxDecoration(
+                    color: _hijau,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                        color: Theme.of(context).scaffoldBackgroundColor,
+                        width: 2),
+                  ),
+                  child: const Icon(Icons.photo_camera,
+                      color: Colors.white, size: 15),
+                ),
+              ),
+            ],
+          )
+        : avatar;
+    return Semantics(
+      button: onTap != null,
+      label: bytes == null ? 'Tambah foto profil' : 'Foto profil',
+      child: InkWell(
+        onTap: onTap,
+        customBorder: const CircleBorder(),
+        child: isi,
+      ),
+    );
+  }
+}
+
 // ---------------------------------------------------------------- pengaturan
 class Pengaturan extends StatelessWidget {
   const Pengaturan({
@@ -3199,6 +3403,9 @@ class Pengaturan extends StatelessWidget {
     required this.ubahAnggaran,
     required this.data,
     required this.keluar,
+    required this.fotoProfil,
+    required this.ubahFotoProfil,
+    required this.muatUlang,
   });
   final bool gelap;
   final ValueChanged<bool> ubahGelap;
@@ -3208,6 +3415,9 @@ class Pengaturan extends StatelessWidget {
   final ValueChanged<int> ubahAnggaran;
   final List<Transaksi> data;
   final VoidCallback keluar;
+  final Uint8List? fotoProfil;
+  final Future<void> Function(Uint8List?) ubahFotoProfil;
+  final Future<void> Function() muatUlang;
 
   @override
   Widget build(BuildContext context) {
@@ -3222,13 +3432,11 @@ class Pengaturan extends StatelessWidget {
             indeks: 0,
             child: Row(
               children: [
-                Container(
-                  width: 64,
-                  height: 64,
-                  decoration: const BoxDecoration(
-                      gradient: _gradienHijau, shape: BoxShape.circle),
-                  child: const Icon(Icons.account_balance_wallet,
-                      color: Colors.white, size: 34),
+                AvatarProfil(
+                  bytes: fotoProfil,
+                  radius: 32,
+                  tampilBadgeKamera: true,
+                  onTap: () => _pilihFotoProfil(context),
                 ),
                 const SizedBox(width: 16),
                 Expanded(
@@ -3261,6 +3469,16 @@ class Pengaturan extends StatelessWidget {
             child: Card(
               child: Column(
                 children: [
+                  ListTile(
+                    leading: const Icon(Icons.account_circle, color: _hijau),
+                    title: const Text('Foto Profil'),
+                    subtitle: Text(fotoProfil == null
+                        ? 'Tambah foto sendiri'
+                        : 'Ganti atau hapus foto'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _pilihFotoProfil(context),
+                  ),
+                  const Divider(height: 1, indent: 56),
                   ListTile(
                     leading: const Icon(Icons.track_changes, color: _merah),
                     title: const Text('Atur Anggaran Bulanan'),
@@ -3308,6 +3526,7 @@ class Pengaturan extends StatelessWidget {
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () async {
                       await Cloud.sinkronkan();
+                      await muatUlang();
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                             SnackBar(content: Text(Cloud.status)));
@@ -3368,6 +3587,97 @@ class Pengaturan extends StatelessWidget {
         ],
       ),
     );
+  }
+
+
+  Future<void> _pilihFotoProfil(BuildContext context) async {
+    final aksi = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.photo_library, color: _hijau),
+              title: Text(fotoProfil == null
+                  ? 'Pilih dari Galeri'
+                  : 'Ganti dari Galeri'),
+              onTap: () => Navigator.pop(ctx, 'galeri'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_camera, color: _hijau),
+              title: const Text('Ambil dari Kamera'),
+              onTap: () => Navigator.pop(ctx, 'kamera'),
+            ),
+            if (fotoProfil != null)
+              ListTile(
+                leading: const Icon(Icons.delete, color: _merah),
+                title: const Text('Hapus Foto Profil'),
+                onTap: () => Navigator.pop(ctx, 'hapus'),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+    if (aksi == null || !context.mounted) return;
+    if (aksi == 'hapus') {
+      final yakin = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Hapus foto profil?'),
+          content: Text(Cloud.pengguna == null
+              ? 'Foto akan dihapus dari HP ini.'
+              : 'Foto akan dihapus dari HP dan akun cloud kamu.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Batal')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Hapus')),
+          ],
+        ),
+      );
+      if (yakin != true || !context.mounted) return;
+      await ubahFotoProfil(null);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Foto profil dihapus.')));
+      }
+      return;
+    }
+    try {
+      final berkas = await ImagePicker().pickImage(
+        source: aksi == 'kamera' ? ImageSource.camera : ImageSource.gallery,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        imageQuality: 82,
+      );
+      if (berkas == null || !context.mounted) return;
+      final mentah = await berkas.readAsBytes();
+      final kecil = await kompresFotoProfil(mentah);
+      if (!context.mounted) return;
+      if (kecil == null) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Foto terlalu besar/rumit, coba foto lain.')));
+        return;
+      }
+      await ubahFotoProfil(kecil);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(Cloud.pengguna == null
+                ? 'Foto profil tersimpan di HP ini.'
+                : 'Foto profil tersimpan, sinkron ke akun berjalan.')));
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text(
+                'Foto gagal dibuka. Cek izin galeri/kamera lalu coba lagi.')));
+      }
+    }
   }
 
   Future<void> _dialogAnggaran(BuildContext context) async {
