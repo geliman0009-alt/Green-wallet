@@ -410,11 +410,19 @@ jobs:
               }
           '''
                   t = re.sub(r"(?m)^(android\s*\{)", r"\1" + blok, t, count=1)
-                  t = t.replace(
-                      'signingConfig = signingConfigs.getByName("debug")',
-                      'signingConfig = signingConfigs.getByName("release")')
-                  p.write_text(t)
+              # Selalu paksa build release memakai signing release,
+              # walau key.properties sudah ada di gradle repo.
+              t = t.replace(
+                  'signingConfig = signingConfigs.getByName("debug")',
+                  'signingConfig = signingConfigs.getByName("release")')
+              if 'create("release")' not in t or 'getByName("release")' not in t:
+                  raise SystemExit(
+                      "Signing release tidak terpasang di build.gradle.kts; "
+                      "build dihentikan agar APK tidak bertanda tangan beda.")
+              p.write_text(t)
               print("signing release dari secret aktif")
+          else:
+              raise SystemExit("android/app/build.gradle.kts tidak ditemukan; signing tidak bisa dipastikan.")
           PY
           else
             echo "::error::Secret signing kosong. Build dihentikan agar tidak menghasilkan APK bertanda tangan acak."
@@ -481,11 +489,45 @@ jobs:
       - name: Analisis Dart (error saja yang menggagalkan)
         run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/main.dart
 
-      - name: Build APK (arm64, tanpa shrink)
-        run: flutter build apk --release --no-shrink --target-platform android-arm64
+      # versionCode WAJIB selalu naik agar Android menerima APK
+      # sebagai update di atas yang terinstal (instal menimpa,
+      # data tetap). Tanpa ini versionCode mengikuti pubspec
+      # (tetap, mis. +1) dan instal bisa ditolak
+      # "Aplikasi tidak terinstal". github.run_number naik tiap
+      # run workflow ini; offset 100000 memastikan jauh di atas
+      # versionCode lama dari pubspec. versionName tetap dari
+      # pubspec. CATATAN: sesudah ini APK lama (versionCode
+      # kecil) tidak bisa lagi menimpa APK baru (downgrade
+      # ditolak Android) — selalu instal build terbaru.
+      - name: Build APK (arm64, tanpa shrink, versionCode naik)
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          VERSION_CODE=$((100000 + RUN_NUMBER))
+          VERSION_NAME=$(grep -E '^version:' pubspec.yaml | head -1 \
+            | sed -E 's/^version:[[:space:]]*//; s/\+.*//; s/[[:space:]]//g')
+          if [ -z "$VERSION_NAME" ]; then VERSION_NAME="1.0.0"; fi
+          echo "versionName=$VERSION_NAME versionCode=$VERSION_CODE"
+          flutter build apk --release --no-shrink \
+            --target-platform android-arm64 \
+            --build-name="$VERSION_NAME" \
+            --build-number="$VERSION_CODE"
 
       - name: Cek ukuran APK
         run: ls -lh build/app/outputs/flutter-apk/app-release.apk
+
+      # Bukti di log: package, versionCode/Name, min/target SDK,
+      # dan sidik jari sertifikat signing (SHA-256 publik, bukan
+      # rahasia). Bandingkan antar-run: sertifikat harus SAMA,
+      # versionCode harus NAIK. Beda sertifikat = APK tidak bisa
+      # menimpa yang lama.
+      - name: Verifikasi APK (versi + sertifikat signing)
+        run: |
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          echo "build-tools: $BT"
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package:|^sdkVersion:|^targetSdkVersion:" || true
+          "$BT/apksigner" verify --print-certs "$APK" | grep -iE "SHA-256|Signer" || true
 
       - name: Simpan APK buat diunduh
         uses: actions/upload-artifact@v4
