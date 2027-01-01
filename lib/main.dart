@@ -800,7 +800,7 @@ class Db {
     await d.delete('pocket');
     pocketCache = [];
     await d.delete('pengaturan',
-        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         whereArgs: [
           'anggaran',
           'notifikasi',
@@ -816,6 +816,7 @@ class Db {
           'fitur_target_json',
           'fitur_rekening_json',
           'fitur_hutang_json',
+          'fitur_emas_json',
           'pin_aktif',
           'pin_hash',
           'pin_garam',
@@ -882,7 +883,8 @@ class Db {
             'mode_gelap',
             'fitur_target_json',
             'fitur_rekening_json',
-            'fitur_hutang_json'
+            'fitur_hutang_json',
+            'fitur_emas_json'
           }.contains(kunci)) {
       await d.insert(
           'pengaturan',
@@ -1155,6 +1157,8 @@ class Cloud {
               await Db.ambilPengaturan('fitur_rekening_json') ?? '[]',
           'fitur_hutang_json':
               await Db.ambilPengaturan('fitur_hutang_json') ?? '[]',
+          'fitur_emas_json':
+              await Db.ambilPengaturan('fitur_emas_json') ?? '[]',
           'diubah_pada': capLokal,
         });
       }
@@ -3359,6 +3363,16 @@ class Beranda extends StatelessWidget {
           const SizedBox(height: 20),
           Muncul(
             indeks: 4,
+            child: _WidgetBeranda(
+              semua: semua,
+              anggaran: anggaran,
+              pengeluaran: pengeluaran,
+              bukaPengaturan: bukaPengaturan,
+            ),
+          ),
+          const SizedBox(height: 20),
+          Muncul(
+            indeks: 5,
             child: Card(
               child: Padding(
                 padding: const EdgeInsets.all(18),
@@ -3459,6 +3473,332 @@ class Beranda extends StatelessWidget {
         ),
       ],
     );
+  }
+}
+
+
+/// Widget keuangan di Beranda: target tabungan, nabung emas,
+/// rekening, hutang/piutang, dan anggaran. Semua nominal (termasuk
+/// gram emas dan persen) menghormati mode nominal tersembunyi.
+class _WidgetBeranda extends StatefulWidget {
+  const _WidgetBeranda({
+    required this.semua,
+    required this.anggaran,
+    required this.pengeluaran,
+    required this.bukaPengaturan,
+  });
+  final List<Transaksi> semua;
+  final int anggaran;
+  final int pengeluaran;
+  final VoidCallback bukaPengaturan;
+  @override
+  State<_WidgetBeranda> createState() => _WidgetBerandaState();
+}
+
+class _WidgetBerandaState extends State<_WidgetBeranda> {
+  List<TargetTabungan> _target = [];
+  List<Rekening> _rekening = [];
+  List<HutangPiutang> _hutang = [];
+  NabungEmas _emas = NabungEmas();
+
+  @override
+  void initState() {
+    super.initState();
+    _muat();
+  }
+
+  Future<void> _muat() async {
+    final hasil = await Future.wait([
+      FiturData.target(),
+      FiturData.rekening(),
+      FiturData.hutang(),
+      FiturData.emas(),
+    ]);
+    if (!mounted) return;
+    setState(() {
+      _target = hasil[0] as List<TargetTabungan>;
+      _rekening = hasil[1] as List<Rekening>;
+      _hutang = hasil[2] as List<HutangPiutang>;
+      _emas = hasil[3] as NabungEmas;
+    });
+  }
+
+  Future<void> _buka(Widget halaman) async {
+    await Navigator.push(context, ruteHalus(halaman));
+    await _muat();
+  }
+
+  Future<void> _editEmas() async {
+    final gram = TextEditingController(
+        text: _emas.gramMg > 0 ? formatGram(_emas.gramMg) : '');
+    final target = TextEditingController(
+        text: _emas.targetMg > 0 ? formatGram(_emas.targetMg) : '');
+    final harga = TextEditingController(
+        text: _emas.hargaPerGram > 0
+            ? formatNominalSen(_emas.hargaPerGram)
+            : '');
+    final simpan = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Nabung Emas'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: gram,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                  labelText: 'Emas terkumpul (gram)',
+                  hintText: 'Contoh: 1,25'),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: target,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(
+                  labelText: 'Target (gram)', hintText: 'Contoh: 10'),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: harga,
+              keyboardType: TextInputType.number,
+              inputFormatters: const [FormatNominalIndonesia()],
+              decoration: const InputDecoration(
+                  labelText: 'Harga per gram (Rp, manual)',
+                  hintText: 'Isi harga emas hari ini'),
+            ),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Batal')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Simpan')),
+        ],
+      ),
+    );
+    if (simpan == true) {
+      _emas
+        ..gramMg = parseGramMg(gram.text) ?? 0
+        ..targetMg = parseGramMg(target.text) ?? 0
+        ..hargaPerGram = parseNominalSen(harga.text) ?? 0;
+      await FiturData.simpanEmas(_emas);
+      await _muat();
+    }
+    gram.dispose();
+    target.dispose();
+    harga.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final gelap = Theme.of(context).brightness == Brightness.dark;
+    final redup = gelap ? const Color(0xFF9DB8AA) : const Color(0xFF5F7A6B);
+    final target = _target.isEmpty ? null : _target.first;
+    final totalRekening = _rekening.fold(
+        0, (s, r) => s + FiturData.saldoRekening(r, widget.semua));
+    final hutangAktif =
+        _hutang.where((h) => h.jenis == 'hutang' && !h.lunas).toList();
+    final piutangAktif =
+        _hutang.where((h) => h.jenis == 'piutang' && !h.lunas).toList();
+    final totalHutang = hutangAktif.fold(0, (s, h) => s + h.jumlah);
+    final totalPiutang = piutangAktif.fold(0, (s, h) => s + h.jumlah);
+    final sisaAnggaran = widget.anggaran - widget.pengeluaran;
+
+    Widget kartu({
+      required IconData ikon,
+      required Color warna,
+      required Color latar,
+      required String judul,
+      required Widget isi,
+      required VoidCallback onTap,
+    }) =>
+        Card(
+          margin: EdgeInsets.zero,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(26),
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(children: [
+                    LingkaranIkonPastel(
+                        ikon: ikon,
+                        pasangan: PasanganWarna(warna, latar),
+                        ukuran: 40),
+                    const SizedBox(width: 10),
+                    Expanded(
+                        child: Text(judul,
+                            style: const TextStyle(
+                                fontSize: 15, fontWeight: FontWeight.w700))),
+                    Icon(Icons.chevron_right, color: redup, size: 20),
+                  ]),
+                  const SizedBox(height: 12),
+                  isi,
+                ],
+              ),
+            ),
+          ),
+        );
+
+    Widget bar(double persen, Color warna) =>
+        ValueListenableBuilder<bool>(
+          valueListenable: nominalTersembunyi,
+          builder: (_, sembunyi, __) => ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: LinearProgressIndicator(
+              value: sembunyi ? 0 : persen.clamp(0.0, 1.0),
+              minHeight: 8,
+              backgroundColor: warna.withValues(alpha: 0.18),
+              color: warna,
+            ),
+          ),
+        );
+
+    Widget nominal(int sen, {double ukuran = 17}) =>
+        ValueListenableBuilder<bool>(
+          valueListenable: nominalTersembunyi,
+          builder: (_, __, ___) => Text(rpTampil(sen),
+              style: TextStyle(
+                  fontSize: ukuran, fontWeight: FontWeight.w800)),
+        );
+
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const Text('Widget Keuangan',
+          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 12),
+      kartu(
+        ikon: Icons.savings_rounded,
+        warna: const Color(0xFF25B985),
+        latar: const Color(0xFFDDF4E9),
+        judul: 'Target Tabungan',
+        onTap: () => _buka(const HalamanTarget()),
+        isi: target == null
+            ? Text('Belum ada target. Ketuk untuk membuat.',
+                style: TextStyle(color: redup))
+            : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Text(target.nama,
+                    style: const TextStyle(fontWeight: FontWeight.w600)),
+                const SizedBox(height: 4),
+                Row(children: [
+                  nominal(target.terkumpul),
+                  const SizedBox(width: 6),
+                  ValueListenableBuilder<bool>(
+                    valueListenable: nominalTersembunyi,
+                    builder: (_, __, ___) => Text(
+                        'dari ${rpTampil(target.target)} • ${persenTampil(target.persen * 100)}',
+                        style: TextStyle(color: redup, fontSize: 12)),
+                  ),
+                ]),
+                const SizedBox(height: 8),
+                bar(target.persen, const Color(0xFF25B985)),
+              ]),
+      ),
+      const SizedBox(height: 12),
+      kartu(
+        ikon: Icons.diamond_rounded,
+        warna: const Color(0xFFE9B91E),
+        latar: const Color(0xFFFBF3D0),
+        judul: 'Nabung Emas',
+        onTap: _editEmas,
+        isi: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          ValueListenableBuilder<bool>(
+            valueListenable: nominalTersembunyi,
+            builder: (_, sembunyi, __) => Text(
+                sembunyi
+                    ? '••• gram dari ••• gram'
+                    : '${formatGram(_emas.gramMg)} gram dari ${formatGram(_emas.targetMg)} gram • ${persenTampil(_emas.persen * 100)}',
+                style:
+                    const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+          ),
+          const SizedBox(height: 4),
+          ValueListenableBuilder<bool>(
+            valueListenable: nominalTersembunyi,
+            builder: (_, __, ___) => Text(
+                _emas.hargaPerGram > 0
+                    ? 'Nilai ${rpTampil(_emas.nilai)} • harga ${rpTampil(_emas.hargaPerGram)}/gram'
+                    : 'Ketuk untuk isi gram, target, dan harga per gram',
+                style: TextStyle(color: redup, fontSize: 12)),
+          ),
+          const SizedBox(height: 8),
+          bar(_emas.persen, const Color(0xFFE9B91E)),
+        ]),
+      ),
+      const SizedBox(height: 12),
+      Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(
+          child: kartu(
+            ikon: Icons.account_balance_rounded,
+            warna: const Color(0xFF399BE5),
+            latar: const Color(0xFFDDEFFA),
+            judul: 'Rekening',
+            onTap: () =>
+                _buka(HalamanRekening(data: widget.semua, muatUlang: _muat)),
+            isi: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              nominal(totalRekening, ukuran: 15),
+              const SizedBox(height: 4),
+              Text('${_rekening.length} rekening',
+                  style: TextStyle(color: redup, fontSize: 12)),
+            ]),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: kartu(
+            ikon: Icons.handshake_rounded,
+            warna: const Color(0xFFF39A18),
+            latar: const Color(0xFFFCE9C8),
+            judul: 'Hutang & Piutang',
+            onTap: () => _buka(const HalamanHutang()),
+            isi: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              ValueListenableBuilder<bool>(
+                valueListenable: nominalTersembunyi,
+                builder: (_, __, ___) => Text(
+                    'Hutang ${rpTampil(totalHutang)}\nPiutang ${rpTampil(totalPiutang)}',
+                    style: const TextStyle(
+                        fontSize: 13, fontWeight: FontWeight.w700, height: 1.45)),
+              ),
+              const SizedBox(height: 4),
+              Text('${hutangAktif.length + piutangAktif.length} belum lunas',
+                  style: TextStyle(color: redup, fontSize: 12)),
+            ]),
+          ),
+        ),
+      ]),
+      const SizedBox(height: 12),
+      kartu(
+        ikon: Icons.pie_chart_rounded,
+        warna: const Color(0xFF9671D7),
+        latar: const Color(0xFFECE5F7),
+        judul: 'Anggaran Bulan Ini',
+        onTap: widget.bukaPengaturan,
+        isi: widget.anggaran <= 0
+            ? Text('Belum diatur. Ketuk untuk mengatur di Pengaturan.',
+                style: TextStyle(color: redup))
+            : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                Row(children: [
+                  nominal(widget.pengeluaran),
+                  const SizedBox(width: 6),
+                  ValueListenableBuilder<bool>(
+                    valueListenable: nominalTersembunyi,
+                    builder: (_, __, ___) => Text(
+                        'dari ${rpTampil(widget.anggaran)} • sisa ${rpTampil(sisaAnggaran)}',
+                        style: TextStyle(color: redup, fontSize: 12)),
+                  ),
+                ]),
+                const SizedBox(height: 8),
+                bar(widget.anggaran == 0
+                    ? 0
+                    : widget.pengeluaran / widget.anggaran,
+                    const Color(0xFF9671D7)),
+              ]),
+      ),
+    ]);
   }
 }
 
@@ -5461,11 +5801,46 @@ class HutangPiutang {
   }
 }
 
+class NabungEmas {
+  NabungEmas({this.gramMg = 0, this.targetMg = 10000, this.hargaPerGram = 0, this.diubahPada = 0});
+  int gramMg; // miligram: 1250 = 1,25 gram
+  int targetMg;
+  int hargaPerGram; // sen, diisi manual pengguna
+  int diubahPada;
+  double get persen => targetMg <= 0 ? 0 : (gramMg / targetMg).clamp(0.0, 1.0);
+  int get nilai => (gramMg * hargaPerGram) ~/ 1000;
+  Map<String, Object?> toJson() => {'id': 'emas-utama', 'gram_mg': gramMg, 'target_mg': targetMg, 'harga_per_gram': hargaPerGram, 'diubah_pada': diubahPada, 'terhapus': false};
+  static NabungEmas dariJson(Map<String, dynamic> m) => NabungEmas(
+        gramMg: ((m['gram_mg'] as num?)?.toInt() ?? 0).clamp(0, 100000000),
+        targetMg: ((m['target_mg'] as num?)?.toInt() ?? 10000).clamp(0, 100000000),
+        hargaPerGram: _senAman(m['harga_per_gram']),
+        diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
+      );
+}
+
+String formatGram(int mg) {
+  final utuh = mg ~/ 1000;
+  var sisa = (mg % 1000).toString().padLeft(3, '0');
+  sisa = sisa.replaceFirst(RegExp(r'0+$'), '');
+  return sisa.isEmpty ? '$utuh' : '$utuh,$sisa';
+}
+
+int? parseGramMg(String teks) {
+  final t = teks.trim().replaceAll(' ', '').replaceAll('.', ',');
+  if (t.isEmpty) return null;
+  final b = t.split(',');
+  if (b.length > 2 || !RegExp(r'^\d+$').hasMatch(b[0])) return null;
+  if (b.length == 2 && (b[1].length > 3 || !RegExp(r'^\d*$').hasMatch(b[1]))) return null;
+  final mg = int.parse(b[0]) * 1000 + (b.length == 2 && b[1].isNotEmpty ? int.parse(b[1].padRight(3, '0')) : 0);
+  return mg > 100000000 ? null : mg;
+}
+
 class FiturData {
   static const kunciTarget = 'fitur_target_json';
   static const kunciRekening = 'fitur_rekening_json';
   static const kunciHutang = 'fitur_hutang_json';
-  static const semuaKunci = [kunciTarget, kunciRekening, kunciHutang];
+  static const kunciEmas = 'fitur_emas_json';
+  static const semuaKunci = [kunciTarget, kunciRekening, kunciHutang, kunciEmas];
 
   static List<Map<String, dynamic>> _daftarMentah(String? teks) {
     if (teks == null || teks.isEmpty) return [];
@@ -5521,6 +5896,17 @@ class FiturData {
       _simpanDaftar(kunciRekening, daftar.map((e) => e.toJson()).toList());
   static Future<void> simpanHutang(List<HutangPiutang> daftar) =>
       _simpanDaftar(kunciHutang, daftar.map((e) => e.toJson()).toList());
+
+  static Future<NabungEmas> emas() async {
+    final daftar = _daftarMentah(await Db.ambilPengaturan(kunciEmas));
+    if (daftar.isEmpty) return NabungEmas();
+    return NabungEmas.dariJson(daftar.first);
+  }
+
+  static Future<void> simpanEmas(NabungEmas e) async {
+    e.diubahPada = DateTime.now().millisecondsSinceEpoch;
+    await _simpanDaftar(kunciEmas, [e.toJson()]);
+  }
 
   /// Gabung daftar lokal + cloud per item: diubah_pada lebih baru
   /// menang, tombstone ikut supaya hapus tidak hidup lagi.
