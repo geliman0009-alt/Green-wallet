@@ -43,16 +43,20 @@ Future<void> main() async {
   runApp(const GreenWalletApp());
 }
 
-// Soft Pastel Finance (Rangkuman Desain Aplikasi Keuangan).
-const _hijau = Color(0xFF16B65B); // warna utama kedua mode
-const _hijauGelap = Color(0xFF0E7A3E);
-const _merah = Color(0xFFDC2626);
-const _latarTerang = Color(0xFFF7FAF7);
-const _kartuTerang = Color(0xFFE0E6DC);
-const _teksTerang = Color(0xFF183D2B);
-const _latarGelap = Color(0xFF07150F);
-const _kartuGelap = Color(0xFF29332C);
-const _teksGelap = Color(0xFFF1F5F0);
+// Tema mockup Green Wallet: dark green premium, kartu hijau tua
+// membulat besar bertepi mint tipis, aksen hijau terang, teks
+// putih kehijauan. Mode terang pasangan premium-nya: latar mint
+// sangat muda, kartu putih, teks hijau tua pekat.
+const _hijau = Color(0xFF2BE36B); // aksen terang mockup
+const _hijauGelap = Color(0xFF0B6B3A);
+const _mint = Color(0xFF8FF5B6);
+const _merah = Color(0xFFFF6B5E);
+const _latarTerang = Color(0xFFE8F5ED);
+const _kartuTerang = Color(0xFFFFFFFF);
+const _teksTerang = Color(0xFF0A2E1F);
+const _latarGelap = Color(0xFF041F16);
+const _kartuGelap = Color(0xFF0C3828);
+const _teksGelap = Color(0xFFF2FFF7);
 
 /// Semua nominal internal disimpan sebagai SEN (1 rupiah = 100 sen)
 /// supaya desimal seperti ,50 tidak hilang saat disimpan/disinkron.
@@ -83,6 +87,29 @@ String formatNominalSen(int sen) {
 
 String rp(int sen) =>
     sen < 0 ? '-Rp ${formatNominalSen(-sen)}' : 'Rp ${formatNominalSen(sen)}';
+
+/// Mode privasi: nominal disembunyikan di semua layar tampilan
+/// (Beranda, Riwayat, Diagram, Detail Kategori, Pengaturan).
+/// Bawaan TERSEMBUNYI; pilihan pengguna disimpan lokal + cloud
+/// per akun (kunci 'nominal_tersembunyi'). Data tidak berubah,
+/// hanya tampilannya. Formulir tambah/edit & dialog anggaran
+/// tetap menampilkan angka yang sedang diketik pengguna sendiri.
+final ValueNotifier<bool> nominalTersembunyi = ValueNotifier<bool>(true);
+
+const String nominalTopeng = 'Rp \u2022\u2022\u2022\u2022';
+
+/// rp() yang menghormati mode privasi. Widget yang memakainya
+/// wajib dibungkus ValueListenableBuilder(nominalTersembunyi)
+/// supaya ikut berganti saat mata diketuk.
+String rpTampil(int sen) =>
+    nominalTersembunyi.value ? nominalTopeng : rp(sen);
+
+/// Persentase juga disembunyikan: persen membocorkan perbandingan
+/// nominal walau angkanya sendiri tertutup.
+String persenTampil(double persen, {int desimal = 0}) =>
+    nominalTersembunyi.value
+        ? '\u2022\u2022%'
+        : '${persen.toStringAsFixed(desimal)}%';
 
 /// Parse teks Indonesia: titik = ribuan, koma = desimal (maks 2 digit).
 /// "2.055.655.000" -> 205565500000 sen; "1.234,5" -> 123450 sen.
@@ -373,6 +400,291 @@ class Transaksi {
 
 // ---------------------------------------------------------------- database
 
+
+// ------------------------------------------------- baca notifikasi HP
+/// Deteksi transaksi dari notifikasi bank/e-wallet.
+///
+/// PRIVASI: layanan Android (NotificationListenerService) hanya
+/// meneruskan notifikasi dari daftar aplikasi keuangan di bawah,
+/// hanya bila fitur dinyalakan pengguna DAN izin akses notifikasi
+/// diaktifkan manual di Pengaturan HP. Isi mentah antrean hanya
+/// tersimpan lokal di HP (maks 50, kedaluwarsa 7 hari), tidak
+/// pernah dikirim ke cloud. Hasil parse TIDAK disimpan otomatis:
+/// pengguna wajib memeriksa dan menekan Simpan sendiri.
+const _saluranNotif = MethodChannel('green_wallet/notifikasi_transaksi');
+
+const aplikasiKeuangan = <String, String>{
+  'com.bca': 'BCA mobile',
+  'com.bca.mybca.omni.android': 'myBCA',
+  'id.co.bri.brimo': 'BRImo',
+  'id.bmri.livin': "Livin' by Mandiri",
+  'id.co.bni.wondr': 'wondr by BNI',
+  'src.com.bni': 'BNI Mobile',
+  'id.co.bsi.mobile': 'BSI Mobile',
+  'com.btpn.dc': 'Jenius',
+  'com.bcadigital.blu': 'blu by BCA Digital',
+  'id.co.seabank.digitalbank': 'SeaBank',
+  'com.jago.digitalBanking': 'Bank Jago',
+  'com.alloapp.yump': 'Allo Bank',
+  'id.dana': 'DANA',
+  'ovo.id': 'OVO',
+  'com.gojek.gopay': 'GoPay',
+  'com.gojek.app': 'Gojek/GoPay',
+  'com.shopeepay.id': 'ShopeePay',
+  'com.shopee.id': 'Shopee/ShopeePay',
+  'com.telkom.mwallet': 'LinkAja',
+  'id.flip': 'Flip',
+  'com.kredivo.android': 'Kredivo',
+  'com.akulaku.android': 'Akulaku',
+};
+
+class NotifMasuk {
+  NotifMasuk({required this.id, required this.paket, required this.app,
+    required this.judul, required this.isi, required this.waktu});
+  final String id;
+  final String paket;
+  final String app;
+  final String judul;
+  final String isi;
+  final DateTime waktu;
+  String get teks => '$judul. $isi'.trim();
+}
+
+class DrafNotif {
+  DrafNotif({required this.notif, required this.jenis,
+    required this.jumlah, required this.kategori,
+    required this.merchant, required this.catatan});
+  final NotifMasuk notif;
+  String jenis;
+  final int jumlah; // sen
+  String kategori;
+  final String merchant;
+  final String catatan;
+  Transaksi keTransaksi() => Transaksi(
+        jenis: jenis, jumlah: jumlah, kategori: kategori,
+        catatan: catatan, tanggal: notif.waktu);
+}
+
+/// Parser notifikasi transaksi Indonesia. Mengembalikan null bila
+/// bukan transaksi yang jelas (OTP, promo, info saldo, arah tidak
+/// jelas) supaya tidak mengotori antrean konfirmasi.
+class ParserNotif {
+  static final _otpPromo = RegExp(
+      r'\b(otp|kode verifikasi|kode rahasia|jangan (bagikan|berikan)|'
+      r'promo|diskon|cashback hingga|voucher|hadiah|undian|'
+      r'pinjaman|limit kredit|tawaran)\b',
+      caseSensitive: false);
+  static final _masuk = RegExp(
+      r'(diterima|masuk ke|kredit|dana masuk|transfer masuk|'
+      r'top ?up (berhasil|sukses)|isi saldo|refund|pengembalian dana|'
+      r'gaji|salary|thr|bonus masuk|cashback diterima|'
+      r'saldo bertambah|bertambah sebesar)',
+      caseSensitive: false);
+  static final _keluar = RegExp(
+      r'(pembayaran|berhasil bayar|bayar|debet|debit|'
+      r'transfer ke|kirim uang|mengirim|tarik tunai|penarikan|'
+      r'qris|pembelian|belanja|top ?up (ke|dari)|isi pulsa|'
+      r'saldo berkurang|berkurang sebesar|transaksi berhasil)',
+      caseSensitive: false);
+
+  /// "50.000" / "50,000" / "50.000,00" / "50000" -> sen.
+  static int? _keSen(String mentah) {
+    var t = mentah.trim();
+    // Desimal sen di ekor: ,00 atau .00 sesudah grup ribuan.
+    final des = RegExp(r'^(.*)[.,](\d{2})$').firstMatch(t);
+    var sen = 0;
+    if (des != null && RegExp(r'[.,]\d{3}').hasMatch(des.group(1)!)) {
+      sen = int.parse(des.group(2)!);
+      t = des.group(1)!;
+    }
+    final digit = t.replaceAll(RegExp(r'[.,]'), '');
+    if (!RegExp(r'^\d+$').hasMatch(digit)) return null;
+    final rupiah = int.tryParse(digit);
+    if (rupiah == null || rupiah <= 0) return null;
+    final hasil = rupiah * 100 + sen;
+    return hasil > _maksSen ? null : hasil;
+  }
+
+  static int? _nominal(String teks) {
+    final pola = RegExp(
+        r'(?:rp|idr)\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{2})?|'
+        r'[0-9]+(?:[.,][0-9]{2})?)',
+        caseSensitive: false);
+    int? pilihan;
+    for (final m in pola.allMatches(teks)) {
+      final sebelum = teks
+          .substring(math.max(0, m.start - 28), m.start)
+          .toLowerCase();
+      // Lewati nominal saldo/sisa, itu bukan nominal transaksi.
+      if (RegExp(r'(saldo|sisa|balance)\D{0,14}$').hasMatch(sebelum)) {
+        continue;
+      }
+      pilihan ??= _keSen(m.group(1)!);
+      if (pilihan != null) return pilihan;
+    }
+    return null;
+  }
+
+  static String _merchant(String teks, String app) {
+    final pola = [
+      RegExp(r'(?:ke|di|dari|merchant|tujuan|penerima|pengirim|untuk)\s*[:\-]?\s*'
+          r'([A-Za-z0-9&.\- ]{3,40}?)(?=\s+(?:sebesar|rp|idr|pada|tanggal|berhasil|sukses|saldo|ref|no\.|dengan)\b|[.,;|]|$)',
+          caseSensitive: false),
+    ];
+    for (final p in pola) {
+      final m = p.firstMatch(teks);
+      if (m != null) {
+        final nama = m.group(1)!.trim().replaceAll(RegExp(r'\s+'), ' ');
+        if (nama.length >= 3 &&
+            !RegExp(r'^(rekening|saldo|akun|anda|kamu)$',
+                    caseSensitive: false)
+                .hasMatch(nama)) {
+          return nama;
+        }
+      }
+    }
+    return app;
+  }
+
+  static String _kategori(String teks, String jenis) {
+    final t = teks.toLowerCase();
+    bool ada(List<String> k) => k.any(t.contains);
+    if (jenis == 'pemasukan') {
+      if (ada(['gaji', 'salary', 'thr'])) return 'Gaji';
+      if (ada(['bonus', 'cashback', 'refund'])) return 'Bonus';
+      if (ada(['transfer', 'diterima', 'kiriman'])) {
+        return 'Transfer Masuk';
+      }
+      return 'Lainnya';
+    }
+    if (ada(['makan', 'resto', 'kopi', 'coffee', 'gofood', 'grabfood',
+        'shopeefood', 'kuliner', 'warung', 'cafe', 'kafe'])) {
+      return 'Makanan & Minuman';
+    }
+    if (ada(['grab', 'gojek', 'ojek', 'pertamina', 'bensin', 'bbm',
+        'parkir', 'tol ', 'kai', 'tiket', 'transport'])) {
+      return 'Transportasi';
+    }
+    if (ada(['pln', 'listrik', 'pdam', 'internet', 'wifi', 'pulsa',
+        'bpjs', 'tagihan', 'token'])) {
+      return 'Tagihan';
+    }
+    if (ada(['apotek', 'klinik', 'rumah sakit', 'dokter', 'obat'])) {
+      return 'Kesehatan';
+    }
+    if (ada(['shopee', 'tokopedia', 'lazada', 'belanja', 'toko'])) {
+      return 'Belanja';
+    }
+    if (ada(['sekolah', 'kuliah', 'kursus', 'spp'])) return 'Pendidikan';
+    if (ada(['bioskop', 'film', 'game', 'netflix', 'spotify'])) {
+      return 'Hiburan';
+    }
+    return 'Lainnya';
+  }
+
+  static DrafNotif? parse(NotifMasuk n) {
+    final teks = n.teks;
+    if (_otpPromo.hasMatch(teks)) return null;
+    final jumlah = _nominal(teks);
+    if (jumlah == null || jumlah < 100) return null; // < Rp1 abaikan
+    final masuk = _masuk.hasMatch(teks);
+    final keluar = _keluar.hasMatch(teks);
+    if (!masuk && !keluar) return null;
+    // "top up" dari sisi bank = keluar, dari e-wallet = masuk:
+    // kata masuk/keluar lain yang menentukan; bila dua-duanya ada,
+    // utamakan frasa yang muncul lebih dulu di teks.
+    String jenis;
+    if (masuk && keluar) {
+      jenis = _masuk.firstMatch(teks)!.start <=
+              _keluar.firstMatch(teks)!.start
+          ? 'pemasukan'
+          : 'pengeluaran';
+    } else {
+      jenis = masuk ? 'pemasukan' : 'pengeluaran';
+    }
+    final merchant = _merchant(teks, n.app);
+    return DrafNotif(
+      notif: n,
+      jenis: jenis,
+      jumlah: jumlah,
+      kategori: _kategori(teks, jenis),
+      merchant: merchant,
+      catatan: '$merchant (${n.app})',
+    );
+  }
+}
+
+/// Jembatan ke layanan Android. Semua gagal-aman: di perangkat/
+/// build tanpa layanan, fitur tampil mati, aplikasi tetap jalan.
+class BacaNotif {
+  static Future<({bool izin, bool aktif})> status() async {
+    try {
+      final r = await _saluranNotif.invokeMapMethod<String, dynamic>(
+          'status');
+      return (
+        izin: r?['izin'] == true,
+        aktif: r?['aktif'] == true,
+      );
+    } catch (_) {
+      return (izin: false, aktif: false);
+    }
+  }
+
+  static Future<void> aturAktif(bool aktif) async {
+    try {
+      await _saluranNotif.invokeMethod('aturAktif', {'aktif': aktif});
+    } catch (_) {}
+  }
+
+  static Future<void> bukaPengaturanAkses() async {
+    try {
+      await _saluranNotif.invokeMethod('bukaPengaturan');
+    } catch (_) {}
+  }
+
+  static Future<List<NotifMasuk>> ambilAntrean() async {
+    try {
+      final mentah =
+          await _saluranNotif.invokeMethod<String>('ambilAntrean');
+      if (mentah == null || mentah.isEmpty) return [];
+      final daftar = jsonDecode(mentah) as List<dynamic>;
+      final batas = DateTime.now().subtract(const Duration(days: 7));
+      return daftar
+          .whereType<Map<String, dynamic>>()
+          .map((m) => NotifMasuk(
+                id: '${m['id'] ?? ''}',
+                paket: '${m['paket'] ?? ''}',
+                app: aplikasiKeuangan['${m['paket']}'] ??
+                    '${m['app'] ?? 'Aplikasi keuangan'}',
+                judul: '${m['judul'] ?? ''}',
+                isi: '${m['isi'] ?? ''}',
+                waktu: DateTime.fromMillisecondsSinceEpoch(
+                    (m['waktu'] as num?)?.toInt() ?? 0),
+              ))
+          .where((n) =>
+              n.id.isNotEmpty &&
+              aplikasiKeuangan.containsKey(n.paket) &&
+              n.waktu.isAfter(batas))
+          .toList()
+        ..sort((a, b) => b.waktu.compareTo(a.waktu));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  static Future<void> hapus(String id) async {
+    try {
+      await _saluranNotif.invokeMethod('hapus', {'id': id});
+    } catch (_) {}
+  }
+
+  static Future<void> kosongkan() async {
+    try {
+      await _saluranNotif.invokeMethod('kosongkan');
+    } catch (_) {}
+  }
+}
+
 // ---------------------------------------------------------------- pengingat
 /// Notifikasi lokal beneran (bukan toggle pajangan): pengingat
 /// harian catat pengeluaran + peringatan anggaran bulan ini.
@@ -560,7 +872,7 @@ class Db {
     final dir = await getApplicationDocumentsDirectory();
     _db = await openDatabase(
       '${dir.path}/green_wallet.db',
-      version: 5,
+      version: 6,
       onCreate: (db, v) async {
         await db.execute('''
         CREATE TABLE transaksi(
@@ -576,6 +888,8 @@ class Db {
         )''');
         await db.execute(
             'CREATE TABLE pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
+        await db.execute('''CREATE TABLE notif_diproses(
+          id TEXT PRIMARY KEY, waktu INTEGER NOT NULL)''');
         await db.execute('''CREATE TABLE pocket(
           id INTEGER PRIMARY KEY AUTOINCREMENT, jenis TEXT NOT NULL,
           nama TEXT NOT NULL, ikon TEXT NOT NULL, warna INTEGER NOT NULL,
@@ -585,6 +899,8 @@ class Db {
       onUpgrade: (db, lama, baru) async {
         await db.execute(
             'CREATE TABLE IF NOT EXISTS pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
+        await db.execute('''CREATE TABLE IF NOT EXISTS notif_diproses(
+          id TEXT PRIMARY KEY, waktu INTEGER NOT NULL)''');
         await db.execute('''CREATE TABLE IF NOT EXISTS pocket(
           id INTEGER PRIMARY KEY AUTOINCREMENT, jenis TEXT NOT NULL,
           nama TEXT NOT NULL, ikon TEXT NOT NULL, warna INTEGER NOT NULL,
@@ -745,21 +1061,49 @@ class Db {
     final d = await db;
     await d.delete('transaksi');
     await d.delete('pocket');
+    await d.delete('notif_diproses');
+    await BacaNotif.kosongkan();
     pocketCache = [];
     await d.delete('pengaturan',
-        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         whereArgs: [
           'anggaran',
           'notifikasi',
           'notif_jam',
           'notif_anggaran',
+          'nominal_tersembunyi',
           'mode_gelap',
           'pengaturan_cap',
           'pemilik_uid',
           'foto_profil_base64',
           'foto_profil_cap',
-          'foto_profil_terhapus'
+          'foto_profil_terhapus',
+          'baca_notif'
         ]);
+    // Akun berikutnya/tamu mulai dari bawaan: nominal tersembunyi.
+    nominalTersembunyi.value = true;
+  }
+
+  /// Hash notifikasi yang sudah dikonfirmasi/diabaikan, supaya
+  /// notifikasi yang sama tidak muncul lagi. Hanya lokal.
+  static Future<Set<String>> notifDiproses() async {
+    final d = await db;
+    final batas = DateTime.now()
+        .subtract(const Duration(days: 30))
+        .millisecondsSinceEpoch;
+    await d.delete('notif_diproses',
+        where: 'waktu < ?', whereArgs: [batas]);
+    final rows = await d.query('notif_diproses', columns: ['id']);
+    return rows.map((r) => '${r['id']}').toSet();
+  }
+
+  static Future<void> tandaiNotifDiproses(String id) async {
+    final d = await db;
+    await d.insert(
+        'notif_diproses',
+        {'id': id, 'waktu': DateTime.now().millisecondsSinceEpoch},
+        conflictAlgorithm: ConflictAlgorithm.replace);
+    await BacaNotif.hapus(id);
   }
 
   static Future<List<Transaksi>> semua() async {
@@ -815,6 +1159,7 @@ class Db {
             'notifikasi',
             'notif_jam',
             'notif_anggaran',
+            'nominal_tersembunyi',
             'mode_gelap'
           }.contains(kunci)) {
       await d.insert(
@@ -1045,6 +1390,7 @@ class Cloud {
           'notifikasi',
           'notif_jam',
           'notif_anggaran',
+          'nominal_tersembunyi',
           'mode_gelap'
         ]) {
           if (m[k] != null) {
@@ -1058,6 +1404,8 @@ class Cloud {
         }
         await Db.simpanPengaturan('pengaturan_cap', '$capJauh',
             keCloud: false);
+        nominalTersembunyi.value =
+            await Db.ambilPengaturan('nominal_tersembunyi') != '0';
       } else if (capLokal > capJauh) {
         final anggaranSen =
             int.tryParse(await Db.ambilPengaturan('anggaran') ?? '') ?? 0;
@@ -1070,6 +1418,8 @@ class Cloud {
               await Db.ambilPengaturan('notif_jam') ?? '20:00',
           'notif_anggaran':
               await Db.ambilPengaturan('notif_anggaran') ?? '1',
+          'nominal_tersembunyi':
+              await Db.ambilPengaturan('nominal_tersembunyi') ?? '1',
           'mode_gelap':
               await Db.ambilPengaturan('mode_gelap') ?? '0',
           'diubah_pada': capLokal,
@@ -1612,7 +1962,7 @@ const _oranye = Color(0xFFF39A18);
 const _gradienHijau = LinearGradient(
   begin: Alignment.topLeft,
   end: Alignment.bottomRight,
-  colors: [Color(0xFF16B65B), Color(0xFF129A4D), Color(0xFF0E7A3E)],
+  colors: [Color(0xFF5CF08A), Color(0xFF22C55E), Color(0xFF0E7A3E)],
 );
 
 const _ikonKategori = <String, IconData>{
@@ -1661,7 +2011,7 @@ const _pasanganKategori = <String, PasanganWarna>{
   'Jualan': PasanganWarna(Color(0xFF25B985), Color(0xFFDDF4E9)),
   'Transfer Masuk': PasanganWarna(Color(0xFF399BE5), Color(0xFFDDEFFA)),
   'Transfer': PasanganWarna(Color(0xFF399BE5), Color(0xFFDDEFFA)),
-  'Lainnya': PasanganWarna(Color(0xFF7A8A80), Color(0xFFE6ECE8)),
+  'Lainnya': PasanganWarna(Color(0xFF7FA08E), Color(0xFFE6ECE8)),
 };
 
 const pilihanIkonPocket = <String, IconData>{
@@ -1788,7 +2138,7 @@ PasanganWarna pasanganKategori(String k, [String? jenis]) {
   final p = cariPocket(k, jenis);
   if (p != null) return pasanganUntukWarna(Color(p.warna));
   return _pasanganKategori[k] ??
-      const PasanganWarna(Color(0xFF7A8A80), Color(0xFFE6ECE8));
+      const PasanganWarna(Color(0xFF7FA08E), Color(0xFFE6ECE8));
 }
 
 String namaKategoriBaru(String? k) {
@@ -1804,6 +2154,8 @@ String namaKategoriBaru(String? k) {
 }
 
 /// Angka rupiah yang menghitung naik/turun halus saat nilai berubah.
+/// Saat mode privasi aktif tampil topeng 'Rp ••••' dengan animasi
+/// fade+geser; saat dibuka lagi angka menghitung naik dari nol.
 class AngkaAnimasi extends StatelessWidget {
   const AngkaAnimasi(this.nilai, {super.key, this.gaya, this.awalan = ''});
   final int nilai;
@@ -1812,11 +2164,33 @@ class AngkaAnimasi extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return TweenAnimationBuilder<double>(
-      tween: Tween(begin: 0, end: nilai.toDouble()),
-      duration: const Duration(milliseconds: 800),
-      curve: Curves.easeOutCubic,
-      builder: (_, v, __) => Text('$awalan${rp(v.round())}', style: gaya),
+    return ValueListenableBuilder<bool>(
+      valueListenable: nominalTersembunyi,
+      builder: (_, tersembunyi, __) => AnimatedSwitcher(
+        duration: const Duration(milliseconds: 320),
+        switchInCurve: Curves.easeOutCubic,
+        switchOutCurve: Curves.easeInCubic,
+        transitionBuilder: (child, anim) => FadeTransition(
+          opacity: anim,
+          child: SlideTransition(
+            position: Tween(
+                    begin: const Offset(0, 0.35), end: Offset.zero)
+                .animate(anim),
+            child: child,
+          ),
+        ),
+        child: tersembunyi
+            ? Text('$awalan$nominalTopeng',
+                key: const ValueKey('topeng'), style: gaya)
+            : TweenAnimationBuilder<double>(
+                key: const ValueKey('angka'),
+                tween: Tween(begin: 0, end: nilai.toDouble()),
+                duration: const Duration(milliseconds: 800),
+                curve: Curves.easeOutCubic,
+                builder: (_, v, __) =>
+                    Text('$awalan${rp(v.round())}', style: gaya),
+              ),
+      ),
     );
   }
 }
@@ -1892,7 +2266,7 @@ class GreenWalletApp extends StatefulWidget {
 }
 
 class _GreenWalletAppState extends State<GreenWalletApp> {
-  bool _gelap = false;
+  bool _gelap = true; // bawaan dark green premium mockup
   bool _masuk = false;
   bool _tamu = false;
 
@@ -1900,7 +2274,7 @@ class _GreenWalletAppState extends State<GreenWalletApp> {
   void initState() {
     super.initState();
     Db.ambilPengaturan('mode_gelap').then((v) {
-      if (mounted && v == '1') setState(() => _gelap = true);
+      if (mounted && v == '0') setState(() => _gelap = false);
     });
     // Sudah login dari sesi sebelumnya: langsung masuk + sinkron.
     if (Cloud.pengguna != null) {
@@ -1919,68 +2293,175 @@ class _GreenWalletAppState extends State<GreenWalletApp> {
     final latar = gelap ? _latarGelap : _latarTerang;
     final kartu = gelap ? _kartuGelap : _kartuTerang;
     final teks = gelap ? _teksGelap : _teksTerang;
+    final redup = gelap
+        ? const Color(0xFFA9C6B6)
+        : const Color(0xFF5F7D6E);
+    final tepi = gelap
+        ? _mint.withValues(alpha: 0.22)
+        : _hijauGelap.withValues(alpha: 0.14);
+    final utama = gelap ? _hijau : const Color(0xFF0E9F52);
     final skema = ColorScheme.fromSeed(
       seedColor: _hijau,
       brightness: b,
     ).copyWith(
-      primary: _hijau,
-      onPrimary: Colors.white,
+      primary: utama,
+      onPrimary: gelap ? const Color(0xFF052E1B) : Colors.white,
+      secondary: _mint,
+      onSecondary: const Color(0xFF052E1B),
       surface: kartu,
       onSurface: teks,
+      onSurfaceVariant: redup,
+      outline: tepi,
+      outlineVariant: tepi,
+      error: _merah,
     );
+    final teksDasar = ThemeData(brightness: b).textTheme;
     return ThemeData(
       brightness: b,
       colorScheme: skema,
       scaffoldBackgroundColor: latar,
       useMaterial3: true,
-      textTheme: ThemeData(brightness: b)
-          .textTheme
-          .apply(bodyColor: teks, displayColor: teks),
+      textTheme: teksDasar
+          .apply(bodyColor: teks, displayColor: teks)
+          .copyWith(
+            headlineSmall: teksDasar.headlineSmall?.copyWith(
+                fontWeight: FontWeight.w800, letterSpacing: -0.4),
+            titleLarge: teksDasar.titleLarge?.copyWith(
+                fontWeight: FontWeight.w800, letterSpacing: -0.3),
+            titleMedium: teksDasar.titleMedium
+                ?.copyWith(fontWeight: FontWeight.w700),
+            bodyMedium: teksDasar.bodyMedium?.copyWith(height: 1.35),
+          ),
       cardTheme: CardThemeData(
         elevation: 0,
         color: kartu,
+        shadowColor: Colors.black.withValues(alpha: 0.25),
         shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20)),
+          borderRadius: BorderRadius.circular(26),
+          side: BorderSide(color: tepi),
+        ),
       ),
       dialogTheme: DialogThemeData(
         backgroundColor: kartu,
+        surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(24)),
+          borderRadius: BorderRadius.circular(28),
+          side: BorderSide(color: tepi),
+        ),
       ),
-      bottomAppBarTheme: BottomAppBarThemeData(color: kartu),
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: kartu,
+        surfaceTintColor: Colors.transparent,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+        ),
+      ),
+      bottomAppBarTheme: BottomAppBarThemeData(
+        color: kartu,
+        elevation: 0,
+        surfaceTintColor: Colors.transparent,
+      ),
+      dividerTheme: DividerThemeData(color: tepi, thickness: 1),
+      listTileTheme: ListTileThemeData(
+        iconColor: utama,
+        textColor: teks,
+        subtitleTextStyle: TextStyle(color: redup, fontSize: 13),
+      ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: kartu,
-        hintStyle: TextStyle(color: teks.withValues(alpha: 0.45)),
-        labelStyle: TextStyle(color: teks.withValues(alpha: 0.75)),
+        fillColor: gelap
+            ? const Color(0xFF0A2E20)
+            : const Color(0xFFF2FAF5),
+        hintStyle: TextStyle(color: redup.withValues(alpha: 0.7)),
+        labelStyle: TextStyle(color: redup),
         prefixStyle: TextStyle(color: teks, fontWeight: FontWeight.bold),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(16),
-          borderSide: BorderSide.none,
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide(color: tepi),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide(color: tepi),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide(color: utama, width: 1.6),
         ),
       ),
       chipTheme: ChipThemeData(
-        backgroundColor: kartu,
-        selectedColor: _hijau,
-        side: BorderSide.none,
-        labelStyle: TextStyle(color: teks),
+        backgroundColor: gelap
+            ? const Color(0xFF0A2E20)
+            : const Color(0xFFF2FAF5),
+        selectedColor: utama,
+        side: BorderSide(color: tepi),
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(999)),
+        labelStyle: TextStyle(color: teks, fontWeight: FontWeight.w600),
       ),
       filledButtonTheme: FilledButtonThemeData(
         style: FilledButton.styleFrom(
-          backgroundColor: _hijau,
-          foregroundColor: Colors.white,
+          backgroundColor: utama,
+          foregroundColor:
+              gelap ? const Color(0xFF052E1B) : Colors.white,
+          padding: const EdgeInsets.symmetric(
+              horizontal: 22, vertical: 16),
+          textStyle:
+              const TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
           shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(18)),
+              borderRadius: BorderRadius.circular(999)),
         ),
       ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          foregroundColor: teks,
+          side: BorderSide(color: tepi),
+          padding: const EdgeInsets.symmetric(
+              horizontal: 22, vertical: 16),
+          textStyle:
+              const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(999)),
+        ),
+      ),
+      textButtonTheme: TextButtonThemeData(
+        style: TextButton.styleFrom(foregroundColor: utama),
+      ),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith(
+            (st) => st.contains(WidgetState.selected)
+                ? const Color(0xFF052E1B)
+                : redup),
+        trackColor: WidgetStateProperty.resolveWith(
+            (st) => st.contains(WidgetState.selected)
+                ? utama
+                : tepi),
+      ),
+      snackBarTheme: SnackBarThemeData(
+        backgroundColor:
+            gelap ? const Color(0xFF0E4030) : const Color(0xFF0A2E1F),
+        contentTextStyle: const TextStyle(color: _teksGelap),
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(18)),
+      ),
+      floatingActionButtonTheme: FloatingActionButtonThemeData(
+        backgroundColor: utama,
+        foregroundColor: gelap ? const Color(0xFF052E1B) : Colors.white,
+        shape: const CircleBorder(),
+        elevation: 4,
+      ),
+      progressIndicatorTheme:
+          ProgressIndicatorThemeData(color: utama),
       appBarTheme: AppBarTheme(
         backgroundColor: Colors.transparent,
         elevation: 0,
+        surfaceTintColor: Colors.transparent,
         foregroundColor: teks,
         titleTextStyle: TextStyle(
           color: teks,
-          fontSize: 19,
-          fontWeight: FontWeight.bold,
+          fontSize: 20,
+          fontWeight: FontWeight.w800,
+          letterSpacing: -0.3,
         ),
       ),
     );
@@ -2308,6 +2789,10 @@ class _KerangkaState extends State<Kerangka> {
   bool _notifikasi = true;
   TimeOfDay _jamPengingat = const TimeOfDay(hour: 20, minute: 0);
   bool _notifAnggaran = true;
+  bool _tersembunyi = true;
+  bool _bacaNotif = false;
+  bool _izinNotif = false;
+  List<DrafNotif> _drafNotif = [];
   Uint8List? _fotoProfil;
 
   @override
@@ -2327,7 +2812,29 @@ class _KerangkaState extends State<Kerangka> {
     final notif = await Db.ambilPengaturan('notifikasi');
     final jamTeks = await Db.ambilPengaturan('notif_jam');
     final notifAnggaran = await Db.ambilPengaturan('notif_anggaran');
+    final tersembunyi = await Db.ambilPengaturan('nominal_tersembunyi');
     final foto = await Db.ambilFotoProfil();
+    final bacaNotif = await Db.ambilPengaturan('baca_notif') == '1';
+    await BacaNotif.aturAktif(bacaNotif);
+    final statusNotif = await BacaNotif.status();
+    var drafNotif = <DrafNotif>[];
+    if (bacaNotif && statusNotif.izin) {
+      final diproses = await Db.notifDiproses();
+      final terlihat = <String>{};
+      for (final n in await BacaNotif.ambilAntrean()) {
+        if (diproses.contains(n.id)) continue;
+        final draf = ParserNotif.parse(n);
+        if (draf == null) continue;
+        // Dedupe antar-app: bank + e-wallet sering memberi tahu
+        // transaksi yang sama. Kunci: jenis+nominal+merchant
+        // dalam jendela 10 menit yang sama.
+        final kunci = '${draf.jenis}|${draf.jumlah}|'
+            '${draf.merchant.toLowerCase()}|'
+            '${n.waktu.millisecondsSinceEpoch ~/ 600000}';
+        if (!terlihat.add(kunci)) continue;
+        drafNotif.add(draf);
+      }
+    }
     if (!mounted) return;
     setState(() {
       _semua = data;
@@ -2340,6 +2847,11 @@ class _KerangkaState extends State<Kerangka> {
       _jamPengingat = TimeOfDay(
           hour: jam.clamp(0, 23), minute: menit.clamp(0, 59));
       _notifAnggaran = notifAnggaran != '0';
+      _tersembunyi = tersembunyi != '0';
+      nominalTersembunyi.value = _tersembunyi;
+      _bacaNotif = bacaNotif;
+      _izinNotif = statusNotif.izin;
+      _drafNotif = drafNotif;
       _fotoProfil = foto.terhapus ? null : decodeFotoProfil(foto.base64);
       _memuat = false;
     });
@@ -2387,6 +2899,72 @@ class _KerangkaState extends State<Kerangka> {
     await _bukaTambah(awal: draf);
   }
 
+  Future<void> _ubahTersembunyi(bool v) async {
+    setState(() => _tersembunyi = v);
+    nominalTersembunyi.value = v;
+    await Db.simpanPengaturan('nominal_tersembunyi', v ? '1' : '0');
+  }
+
+  Future<void> _ubahBacaNotif(bool v) async {
+    if (v) {
+      final yakin = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Baca notifikasi transaksi?'),
+          content: const Text(
+              'Green Wallet akan membaca notifikasi HANYA dari '
+              'aplikasi bank/e-wallet (BCA, BRI, Mandiri, BNI, '
+              'DANA, OVO, GoPay, ShopeePay, dll) untuk mendeteksi '
+              'nominal transaksi.\n\n'
+              'Isi notifikasi hanya tersimpan lokal di HP ini, '
+              'tidak dikirim ke cloud, dan TIDAK disimpan otomatis '
+              '— kamu tetap memeriksa dan menekan Simpan sendiri.\n\n'
+              'Android akan membuka Pengaturan Akses Notifikasi; '
+              'aktifkan Green Wallet di sana. Matikan kapan saja '
+              'dari Pengaturan aplikasi ini.'),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Batal')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Lanjut ke Pengaturan HP')),
+          ],
+        ),
+      );
+      if (yakin != true || !mounted) return;
+      setState(() => _bacaNotif = true);
+      await Db.simpanPengaturan('baca_notif', '1', keCloud: false);
+      await BacaNotif.aturAktif(true);
+      await BacaNotif.bukaPengaturanAkses();
+    } else {
+      setState(() {
+        _bacaNotif = false;
+        _drafNotif = [];
+      });
+      await Db.simpanPengaturan('baca_notif', '0', keCloud: false);
+      await BacaNotif.aturAktif(false);
+      await BacaNotif.kosongkan();
+    }
+    if (mounted) _muat();
+  }
+
+  Future<void> _bukaKonfirmasiNotif() async {
+    if (_drafNotif.isEmpty) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => KonfirmasiNotif(
+        draf: _drafNotif,
+        selesai: () {
+          if (mounted) _muat();
+        },
+      ),
+    );
+    if (mounted) _muat();
+  }
+
   void _pilihBulan(DateTime bulan) {
     setState(() => _bulan = DateTime(bulan.year, bulan.month));
   }
@@ -2414,6 +2992,8 @@ class _KerangkaState extends State<Kerangka> {
         lihatSemua: () => setState(() => _tab = 1),
         lihatDiagram: () => setState(() => _tab = 2),
         fotoProfil: _fotoProfil,
+        tersembunyi: _tersembunyi,
+        ubahTersembunyi: _ubahTersembunyi,
         bukaPengaturan: () => setState(() => _tab = 3),
         bukaDetail: (masuk) => Navigator.push(
           context,
@@ -2459,6 +3039,8 @@ class _KerangkaState extends State<Kerangka> {
           await Db.simpanPengaturan('notif_jam', teks);
           await _jadwalkanPengingat();
         },
+        tersembunyi: _tersembunyi,
+        ubahTersembunyi: _ubahTersembunyi,
         notifAnggaran: _notifAnggaran,
         ubahNotifAnggaran: (v) async {
           setState(() => _notifAnggaran = v);
@@ -2476,13 +3058,53 @@ class _KerangkaState extends State<Kerangka> {
         fotoProfil: _fotoProfil,
         ubahFotoProfil: _ubahFotoProfil,
         muatUlang: _muat,
+        bacaNotif: _bacaNotif,
+        izinNotif: _izinNotif,
+        jumlahDrafNotif: _drafNotif.length,
+        ubahBacaNotif: _ubahBacaNotif,
+        bukaKonfirmasiNotif: _bukaKonfirmasiNotif,
       ),
     ];
 
     return Scaffold(
       body: _memuat
           ? const Center(child: CircularProgressIndicator(color: _hijau))
-          : AnimatedSwitcher(
+          : Column(
+              children: [
+                if (_drafNotif.isNotEmpty)
+                  SafeArea(
+                    bottom: false,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                      child: Material(
+                        color: _kartuGelap,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(24),
+                          side: BorderSide(
+                              color: _mint.withValues(alpha: 0.35)),
+                        ),
+                        child: ListTile(
+                          leading: const Icon(
+                              Icons.notifications_active,
+                              color: _mint),
+                          title: Text(
+                              '${_drafNotif.length} transaksi dari '
+                              'notifikasi menunggu konfirmasi',
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold)),
+                          subtitle: const Text(
+                              'Periksa dulu — belum tersimpan',
+                              style: TextStyle(color: Colors.white70)),
+                          trailing: const Icon(Icons.chevron_right,
+                              color: Colors.white),
+                          onTap: _bukaKonfirmasiNotif,
+                        ),
+                      ),
+                    ),
+                  ),
+                Expanded(
+                  child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 380),
               switchInCurve: Curves.easeOutCubic,
               switchOutCurve: Curves.easeInCubic,
@@ -2495,13 +3117,14 @@ class _KerangkaState extends State<Kerangka> {
                   child: child,
                 ),
               ),
-              child: KeyedSubtree(
-                  key: ValueKey(_tab), child: halaman[_tab]),
+                    child: KeyedSubtree(
+                        key: ValueKey(_tab), child: halaman[_tab]),
+                  ),
+                ),
+              ],
             ),
       floatingActionButton: FloatingActionButton(
         onPressed: () => _bukaTambah(),
-        backgroundColor: _hijau,
-        foregroundColor: Colors.white,
         shape: const CircleBorder(),
         child: const Icon(Icons.add, size: 30),
       ),
@@ -2527,7 +3150,7 @@ class _KerangkaState extends State<Kerangka> {
 
   Widget _itemNav(int indeks, IconData ikon, String label) {
     final aktif = _tab == indeks;
-    final warna = aktif ? _hijau : Color(0xFF7A8A80);
+    final warna = aktif ? _hijau : Color(0xFF7FA08E);
     return InkWell(
       onTap: () => setState(() => _tab = indeks),
       borderRadius: BorderRadius.circular(16),
@@ -2579,6 +3202,8 @@ class Beranda extends StatelessWidget {
     required this.lihatDiagram,
     required this.bukaDetail,
     required this.fotoProfil,
+    required this.tersembunyi,
+    required this.ubahTersembunyi,
     required this.bukaPengaturan,
   });
   final DateTime bulan;
@@ -2592,6 +3217,8 @@ class Beranda extends StatelessWidget {
   final VoidCallback lihatDiagram;
   final ValueChanged<bool> bukaDetail;
   final Uint8List? fotoProfil;
+  final bool tersembunyi;
+  final ValueChanged<bool> ubahTersembunyi;
   final VoidCallback bukaPengaturan;
 
   @override
@@ -2626,10 +3253,40 @@ class Beranda extends StatelessWidget {
                           style: const TextStyle(
                               fontSize: 18, fontWeight: FontWeight.bold)),
                       const Text('Semoga harimu menyenangkan',
-                          style: TextStyle(color: Color(0xFF7A8A80), fontSize: 12)),
+                          style: TextStyle(color: Color(0xFF7FA08E), fontSize: 12)),
                     ],
                   ),
                 ),
+                Container(
+                  decoration: BoxDecoration(
+                    color: gelap ? _kartuGelap : _kartuTerang,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                        color: _hijau.withValues(alpha: 0.25)),
+                  ),
+                  child: IconButton(
+                    tooltip: tersembunyi
+                        ? 'Tampilkan nominal'
+                        : 'Sembunyikan nominal',
+                    onPressed: () => ubahTersembunyi(!tersembunyi),
+                    icon: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 300),
+                      switchInCurve: Curves.easeOutBack,
+                      transitionBuilder: (child, anim) => FadeTransition(
+                        opacity: anim,
+                        child: ScaleTransition(scale: anim, child: child),
+                      ),
+                      child: Icon(
+                        tersembunyi
+                            ? Icons.visibility_off_rounded
+                            : Icons.visibility_rounded,
+                        key: ValueKey(tersembunyi),
+                        color: tersembunyi ? _hijau : null,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
                 Container(
                   decoration: BoxDecoration(
                     color: gelap ? _kartuGelap : _kartuTerang,
@@ -2781,17 +3438,21 @@ class Beranda extends StatelessWidget {
                   ),
                   if (anggaran > 0) ...[
                     const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text('Anggaran ${rp(anggaran)}',
-                            style: const TextStyle(
-                                color: Colors.white70, fontSize: 12)),
-                        Text(
-                            '${(pengeluaran / anggaran * 100).clamp(0, 999).toStringAsFixed(0)}% terpakai',
-                            style: const TextStyle(
-                                color: Colors.white70, fontSize: 12)),
-                      ],
+                    ValueListenableBuilder<bool>(
+                      valueListenable: nominalTersembunyi,
+                      builder: (_, __, ___) => Row(
+                        mainAxisAlignment:
+                            MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('Anggaran ${rpTampil(anggaran)}',
+                              style: const TextStyle(
+                                  color: Colors.white70, fontSize: 12)),
+                          Text(
+                              '${persenTampil((pengeluaran / anggaran * 100).clamp(0, 999).toDouble())} terpakai',
+                              style: const TextStyle(
+                                  color: Colors.white70, fontSize: 12)),
+                        ],
+                      ),
                     ),
                     const SizedBox(height: 6),
                     ClipRRect(
@@ -2799,7 +3460,10 @@ class Beranda extends StatelessWidget {
                       child: TweenAnimationBuilder<double>(
                         tween: Tween(
                             begin: 0,
-                            end: (pengeluaran / anggaran).clamp(0.0, 1.0)),
+                            end: tersembunyi
+                                ? 0.0
+                                : (pengeluaran / anggaran)
+                                    .clamp(0.0, 1.0)),
                         duration: const Duration(milliseconds: 900),
                         curve: Curves.easeOutCubic,
                         builder: (_, v, __) => LinearProgressIndicator(
@@ -3021,7 +3685,7 @@ class _ChipBulan extends StatelessWidget {
                           ? 'Bulan ini • ketuk untuk ganti bulan'
                           : 'Ketuk untuk pilih bulan lain',
                       style: const TextStyle(
-                          color: Color(0xFF7A8A80), fontSize: 11.5),
+                          color: Color(0xFF7FA08E), fontSize: 11.5),
                     ),
                   ],
                 ),
@@ -3107,7 +3771,7 @@ class _LembarPemilihBulanState extends State<_LembarPemilihBulan> {
                               fontSize: 19, fontWeight: FontWeight.w800)),
                       Text('Langsung ketuk bulannya, tanpa geser-geser',
                           style: TextStyle(
-                              color: Color(0xFF7A8A80), fontSize: 12)),
+                              color: Color(0xFF7FA08E), fontSize: 12)),
                     ],
                   ),
                 ),
@@ -3217,7 +3881,7 @@ class _LembarPemilihBulanState extends State<_LembarPemilihBulan> {
                                 fontSize: 10,
                                 color: terpilih
                                     ? Colors.white70
-                                    : const Color(0xFF7A8A80),
+                                    : const Color(0xFF7FA08E),
                               ),
                             ),
                           ],
@@ -3309,7 +3973,9 @@ class TrenBatang extends StatelessWidget {
       }
     }
     final maks = [...masuk, ...keluar].fold(1, math.max);
-    return SizedBox(
+    return ValueListenableBuilder<bool>(
+      valueListenable: nominalTersembunyi,
+      builder: (_, tersembunyi, __) => SizedBox(
       height: 150,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.end,
@@ -3323,19 +3989,28 @@ class TrenBatang extends StatelessWidget {
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      _batang(masuk[i] / maks, _hijau),
+                      // Tersembunyi: batang rata & pudar, tinggi
+                      // aslinya tidak membocorkan perbandingan.
+                      _batang(tersembunyi ? 0.12 : masuk[i] / maks,
+                          tersembunyi
+                              ? _hijau.withValues(alpha: 0.25)
+                              : _hijau),
                       const SizedBox(width: 3),
-                      _batang(keluar[i] / maks, _oranye),
+                      _batang(tersembunyi ? 0.12 : keluar[i] / maks,
+                          tersembunyi
+                              ? _oranye.withValues(alpha: 0.25)
+                              : _oranye),
                     ],
                   ),
                   const SizedBox(height: 8),
                   Text(hari[i],
                       style:
-                          const TextStyle(fontSize: 11, color: Color(0xFF7A8A80))),
+                          const TextStyle(fontSize: 11, color: Color(0xFF7FA08E))),
                 ],
               ),
             ),
         ],
+      ),
       ),
     );
   }
@@ -3497,11 +4172,16 @@ class DetailKategori extends StatelessWidget {
                     ),
                     title: Text(urut[i].key,
                         style: const TextStyle(fontWeight: FontWeight.w600)),
-                    subtitle: Text(
-                      total == 0
-                          ? '0%'
-                          : '${(urut[i].value / total * 100).toStringAsFixed(1)}%',
-                      style: const TextStyle(fontSize: 12),
+                    subtitle: ValueListenableBuilder<bool>(
+                      valueListenable: nominalTersembunyi,
+                      builder: (_, __, ___) => Text(
+                        total == 0
+                            ? persenTampil(0, desimal: 1)
+                            : persenTampil(
+                                urut[i].value / total * 100,
+                                desimal: 1),
+                        style: const TextStyle(fontSize: 12),
+                      ),
                     ),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
@@ -3510,7 +4190,7 @@ class DetailKategori extends StatelessWidget {
                             gaya: TextStyle(
                                 fontWeight: FontWeight.bold,
                                 color: masuk ? _hijau : _merah)),
-                        const Icon(Icons.chevron_right, color: Color(0xFF7A8A80)),
+                        const Icon(Icons.chevron_right, color: Color(0xFF7FA08E)),
                       ],
                     ),
                     onTap: () => Navigator.push(
@@ -3756,10 +4436,17 @@ class _DiagramState extends State<Diagram> {
                                   duration:
                                       const Duration(milliseconds: 1000),
                                   curve: Curves.easeOutCubic,
-                                  builder: (_, v, __) => CustomPaint(
-                                    size: const Size(158, 158),
-                                    painter: _DonutPainter(
-                                        urut, pengeluaran, v),
+                                  builder: (_, v, __) =>
+                                      ValueListenableBuilder<bool>(
+                                    valueListenable:
+                                        nominalTersembunyi,
+                                    builder: (_, tersembunyi, __) =>
+                                        CustomPaint(
+                                      size: const Size(158, 158),
+                                      painter: _DonutPainter(
+                                          urut, pengeluaran, v,
+                                          tersembunyi: tersembunyi),
+                                    ),
                                   ),
                                 ),
                                 Column(
@@ -3772,7 +4459,7 @@ class _DiagramState extends State<Diagram> {
                                     const Text('Total Pengeluaran',
                                         style: TextStyle(
                                             fontSize: 10,
-                                            color: Color(0xFF7A8A80))),
+                                            color: Color(0xFF7FA08E))),
                                   ],
                                 ),
                               ],
@@ -3798,13 +4485,23 @@ class _DiagramState extends State<Diagram> {
                                             child: Text(e.key,
                                                 style: const TextStyle(
                                                     fontSize: 12))),
-                                        Text(
-                                          pengeluaran == 0
-                                              ? '0%'
-                                              : '${(e.value / pengeluaran * 100).toStringAsFixed(1)}%',
-                                          style: const TextStyle(
-                                              fontSize: 12,
-                                              fontWeight: FontWeight.bold),
+                                        ValueListenableBuilder<bool>(
+                                          valueListenable:
+                                              nominalTersembunyi,
+                                          builder: (_, __, ___) => Text(
+                                            pengeluaran == 0
+                                                ? persenTampil(0,
+                                                    desimal: 1)
+                                                : persenTampil(
+                                                    e.value /
+                                                        pengeluaran *
+                                                        100,
+                                                    desimal: 1),
+                                            style: const TextStyle(
+                                                fontSize: 12,
+                                                fontWeight:
+                                                    FontWeight.bold),
+                                          ),
                                         ),
                                       ],
                                     ),
@@ -3832,11 +4529,15 @@ class _DiagramState extends State<Diagram> {
                     const Icon(Icons.lightbulb, color: Color(0xFFE9B91E)),
                     const SizedBox(width: 12),
                     Expanded(
-                      child: Text(
-                        'Pengeluaran terbesar periode ini adalah '
-                        '${urut.first.key} '
-                        '(${(urut.first.value / pengeluaran * 100).toStringAsFixed(1)}%)',
-                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      child: ValueListenableBuilder<bool>(
+                        valueListenable: nominalTersembunyi,
+                        builder: (_, __, ___) => Text(
+                          'Pengeluaran terbesar periode ini adalah '
+                          '${urut.first.key} '
+                          '(${persenTampil(urut.first.value / pengeluaran * 100, desimal: 1)})',
+                          style:
+                              const TextStyle(fontWeight: FontWeight.w600),
+                        ),
                       ),
                     ),
                   ],
@@ -3879,28 +4580,38 @@ class _DiagramState extends State<Diagram> {
         AngkaAnimasi(nilai,
             gaya: const TextStyle(fontWeight: FontWeight.bold)),
         const SizedBox(height: 8),
-        AnimatedContainer(
-          duration: const Duration(milliseconds: 900),
-          curve: Curves.easeOutCubic,
-          width: 44,
-          height: 14 + 110 * rasio.clamp(0.0, 1.0),
-          decoration: BoxDecoration(
-            color: warna,
-            borderRadius: BorderRadius.circular(10),
+        ValueListenableBuilder<bool>(
+          valueListenable: nominalTersembunyi,
+          builder: (_, tersembunyi, __) => AnimatedContainer(
+            duration: const Duration(milliseconds: 900),
+            curve: Curves.easeOutCubic,
+            width: 44,
+            // Tersembunyi: kedua batang sama pendek & pudar.
+            height: tersembunyi
+                ? 26
+                : 14 + 110 * rasio.clamp(0.0, 1.0),
+            decoration: BoxDecoration(
+              color: tersembunyi
+                  ? warna.withValues(alpha: 0.25)
+                  : warna,
+              borderRadius: BorderRadius.circular(10),
+            ),
           ),
         ),
         const SizedBox(height: 8),
-        Text(label, style: const TextStyle(color: Color(0xFF7A8A80))),
+        Text(label, style: const TextStyle(color: Color(0xFF7FA08E))),
       ],
     );
   }
 }
 
 class _DonutPainter extends CustomPainter {
-  _DonutPainter(this.urut, this.total, this.progres);
+  _DonutPainter(this.urut, this.total, this.progres,
+      {this.tersembunyi = false});
   final List<MapEntry<String, int>> urut;
   final int total;
   final double progres;
+  final bool tersembunyi;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -3911,6 +4622,13 @@ class _DonutPainter extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = 26
       ..strokeCap = StrokeCap.butt;
+    if (tersembunyi) {
+      // Cincin abu polos: proporsi kategori tidak terbaca.
+      cat.color = const Color(0xFF7FA08E).withValues(alpha: 0.35);
+      canvas.drawArc(
+          rect.deflate(14), mulai, math.pi * 2 * progres, false, cat);
+      return;
+    }
     for (final e in urut) {
       final sapuan = (e.value / total) * math.pi * 2 * progres;
       cat.color = warnaKategori(e.key);
@@ -3921,7 +4639,9 @@ class _DonutPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_DonutPainter lama) =>
-      lama.progres != progres || lama.total != total;
+      lama.progres != progres ||
+      lama.total != total ||
+      lama.tersembunyi != tersembunyi;
 }
 
 
@@ -4059,6 +4779,8 @@ class Pengaturan extends StatelessWidget {
     required this.ubahNotifikasi,
     required this.jamPengingat,
     required this.ubahJamPengingat,
+    required this.tersembunyi,
+    required this.ubahTersembunyi,
     required this.notifAnggaran,
     required this.ubahNotifAnggaran,
     required this.anggaran,
@@ -4068,6 +4790,11 @@ class Pengaturan extends StatelessWidget {
     required this.fotoProfil,
     required this.ubahFotoProfil,
     required this.muatUlang,
+    required this.bacaNotif,
+    required this.izinNotif,
+    required this.jumlahDrafNotif,
+    required this.ubahBacaNotif,
+    required this.bukaKonfirmasiNotif,
   });
   final bool gelap;
   final ValueChanged<bool> ubahGelap;
@@ -4075,6 +4802,8 @@ class Pengaturan extends StatelessWidget {
   final Future<void> Function(bool) ubahNotifikasi;
   final TimeOfDay jamPengingat;
   final Future<void> Function(TimeOfDay) ubahJamPengingat;
+  final bool tersembunyi;
+  final ValueChanged<bool> ubahTersembunyi;
   final bool notifAnggaran;
   final Future<void> Function(bool) ubahNotifAnggaran;
   final int anggaran;
@@ -4084,6 +4813,11 @@ class Pengaturan extends StatelessWidget {
   final Uint8List? fotoProfil;
   final Future<void> Function(Uint8List?) ubahFotoProfil;
   final Future<void> Function() muatUlang;
+  final bool bacaNotif;
+  final bool izinNotif;
+  final int jumlahDrafNotif;
+  final Future<void> Function(bool) ubahBacaNotif;
+  final VoidCallback bukaKonfirmasiNotif;
 
   @override
   Widget build(BuildContext context) {
@@ -4119,10 +4853,10 @@ class Pengaturan extends StatelessWidget {
                           Cloud.pengguna?.email ??
                               'Mode tamu — data hanya di HP ini',
                           style:
-                              const TextStyle(color: Color(0xFF7A8A80))),
+                              const TextStyle(color: Color(0xFF7FA08E))),
                       Text(Cloud.status,
                           style: const TextStyle(
-                              color: Color(0xFF7A8A80), fontSize: 12)),
+                              color: Color(0xFF7FA08E), fontSize: 12)),
                     ],
                   ),
                 ),
@@ -4148,11 +4882,29 @@ class Pengaturan extends StatelessWidget {
                   ListTile(
                     leading: const Icon(Icons.track_changes, color: _merah),
                     title: const Text('Atur Anggaran Bulanan'),
-                    subtitle: Text(anggaran > 0
-                        ? rp(anggaran)
-                        : 'Belum diatur'),
+                    subtitle: ValueListenableBuilder<bool>(
+                      valueListenable: nominalTersembunyi,
+                      builder: (_, __, ___) => Text(anggaran > 0
+                          ? rpTampil(anggaran)
+                          : 'Belum diatur'),
+                    ),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () => _dialogAnggaran(context),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  SwitchListTile(
+                    secondary: Icon(
+                        tersembunyi
+                            ? Icons.visibility_off_rounded
+                            : Icons.visibility_rounded,
+                        color: _hijau),
+                    title: const Text('Sembunyikan Nominal'),
+                    subtitle: Text(tersembunyi
+                        ? 'Saldo & transaksi tampil Rp \u2022\u2022\u2022\u2022'
+                        : 'Nominal tampil seperti biasa'),
+                    value: tersembunyi,
+                    activeThumbColor: _hijau,
+                    onChanged: ubahTersembunyi,
                   ),
                   const Divider(height: 1, indent: 56),
                   SwitchListTile(
@@ -4228,6 +4980,45 @@ class Pengaturan extends StatelessWidget {
                     ),
                   ],
                   const Divider(height: 1, indent: 56),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.mark_email_unread,
+                        color: Color(0xFF14B8A6)),
+                    title: const Text('Deteksi dari Notifikasi'),
+                    subtitle: Text(!bacaNotif
+                        ? 'Baca notif bank/e-wallet, konfirmasi '
+                            'manual sebelum simpan'
+                        : izinNotif
+                            ? 'Aktif — hanya app bank/e-wallet, '
+                                'tersimpan lokal'
+                            : 'Izin akses notifikasi belum aktif '
+                                'di Pengaturan HP'),
+                    value: bacaNotif,
+                    activeThumbColor: _hijau,
+                    onChanged: (v) => ubahBacaNotif(v),
+                  ),
+                  if (bacaNotif && !izinNotif)
+                    ListTile(
+                      leading: const Icon(Icons.settings_applications,
+                          color: Color(0xFF14B8A6)),
+                      title: const Text('Aktifkan Akses Notifikasi'),
+                      subtitle: const Text(
+                          'Buka Pengaturan HP, nyalakan Green Wallet'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => BacaNotif.bukaPengaturanAkses(),
+                    ),
+                  if (jumlahDrafNotif > 0)
+                    ListTile(
+                      leading: const Icon(Icons.fact_check,
+                          color: _hijau),
+                      title: Text(
+                          '$jumlahDrafNotif transaksi menunggu '
+                          'konfirmasi'),
+                      subtitle: const Text(
+                          'Periksa nominalnya, belum tersimpan'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: bukaKonfirmasiNotif,
+                    ),
+                  const Divider(height: 1, indent: 56),
                   ListTile(
                     leading: const Icon(Icons.description,
                         color: Color(0xFF399BE5)),
@@ -4265,7 +5056,7 @@ class Pengaturan extends StatelessWidget {
                   ),
                   const Divider(height: 1, indent: 56),
                   ListTile(
-                    leading: const Icon(Icons.info, color: Color(0xFF7A8A80)),
+                    leading: const Icon(Icons.info, color: Color(0xFF7FA08E)),
                     title: const Text('Tentang Aplikasi'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () => showAboutDialog(
@@ -4470,6 +5261,238 @@ class Pengaturan extends StatelessWidget {
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Backup tersimpan: ${tujuan.path}')));
+  }
+}
+
+
+// ------------------------------------------------ konfirmasi notifikasi
+/// Lembar konfirmasi draf dari notifikasi. TIDAK ada yang tersimpan
+/// sebelum pengguna menekan Simpan di sini (atau di formulir edit).
+class KonfirmasiNotif extends StatefulWidget {
+  const KonfirmasiNotif(
+      {super.key, required this.draf, required this.selesai});
+  final List<DrafNotif> draf;
+  final VoidCallback selesai;
+  @override
+  State<KonfirmasiNotif> createState() => _KonfirmasiNotifState();
+}
+
+class _KonfirmasiNotifState extends State<KonfirmasiNotif> {
+  late List<DrafNotif> _daftar;
+
+  @override
+  void initState() {
+    super.initState();
+    _daftar = List.of(widget.draf);
+  }
+
+  Future<void> _simpan(DrafNotif d) async {
+    await Db.simpan(d.keTransaksi());
+    await Db.tandaiNotifDiproses(d.notif.id);
+    if (!mounted) return;
+    setState(() => _daftar.remove(d));
+    widget.selesai();
+    if (_daftar.isEmpty && mounted) Navigator.pop(context);
+  }
+
+  Future<void> _abaikan(DrafNotif d) async {
+    await Db.tandaiNotifDiproses(d.notif.id);
+    if (!mounted) return;
+    setState(() => _daftar.remove(d));
+    widget.selesai();
+    if (_daftar.isEmpty && mounted) Navigator.pop(context);
+  }
+
+  Future<void> _editDetail(DrafNotif d) async {
+    final hasil = await Navigator.push<bool>(
+      context,
+      ruteHalus(TambahTransaksi(awal: d.keTransaksi())),
+    );
+    if (hasil == true) {
+      await Db.tandaiNotifDiproses(d.notif.id);
+      if (!mounted) return;
+      setState(() => _daftar.remove(d));
+      widget.selesai();
+      if (_daftar.isEmpty && mounted) Navigator.pop(context);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.85),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 56,
+                    height: 56,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: _hijau.withValues(alpha: 0.16),
+                      border: Border.all(
+                          color: _mint.withValues(alpha: 0.45)),
+                    ),
+                    child: const Icon(Icons.center_focus_strong,
+                        color: _mint, size: 28),
+                  ),
+                  const SizedBox(width: 14),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Terdeteksi transaksi',
+                            style: TextStyle(
+                                fontSize: 21,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.3)),
+                        SizedBox(height: 4),
+                        Text(
+                            'Kami menemukan transaksi terbaru dari '
+                            'notifikasi bank/e-wallet kamu. Periksa '
+                            'dulu — belum ada yang tersimpan.',
+                            style: TextStyle(color: Color(0xFF7FA08E))),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: ListView.builder(
+                shrinkWrap: true,
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                itemCount: _daftar.length,
+                itemBuilder: (_, i) {
+                  final d = _daftar[i];
+                  final pilihan = d.jenis == 'pemasukan'
+                      ? sumberPemasukan
+                      : kategoriPengeluaran;
+                  if (!pilihan.contains(d.kategori)) {
+                    d.kategori = pilihan.last;
+                  }
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(children: [
+                            CircleAvatar(
+                              backgroundColor:
+                                  latarKategori(d.kategori, d.jenis),
+                              child: Icon(
+                                  ikonKategori(d.kategori, d.jenis),
+                                  color:
+                                      warnaKategori(d.kategori, d.jenis)),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment:
+                                    CrossAxisAlignment.start,
+                                children: [
+                                  Text(d.merchant,
+                                      style: const TextStyle(
+                                          fontWeight: FontWeight.bold,
+                                          fontSize: 16)),
+                                  Text(
+                                      '${d.notif.app} • '
+                                      '${labelTanggal(d.notif.waktu)}',
+                                      style: const TextStyle(
+                                          color: Color(0xFF7FA08E),
+                                          fontSize: 12)),
+                                ],
+                              ),
+                            ),
+                            Text(
+                              '${d.jenis == 'pemasukan' ? '+' : '-'}'
+                              '${rp(d.jumlah)}',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 16,
+                                  color: d.jenis == 'pemasukan'
+                                      ? _hijau
+                                      : _merah),
+                            ),
+                          ]),
+                          const SizedBox(height: 12),
+                          Row(children: [
+                            ChoiceChip(
+                              label: const Text('Pengeluaran'),
+                              selected: d.jenis == 'pengeluaran',
+                              onSelected: (_) => setState(
+                                  () => d.jenis = 'pengeluaran'),
+                            ),
+                            const SizedBox(width: 8),
+                            ChoiceChip(
+                              label: const Text('Pemasukan'),
+                              selected: d.jenis == 'pemasukan',
+                              onSelected: (_) => setState(
+                                  () => d.jenis = 'pemasukan'),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: DropdownButton<String>(
+                                value: d.kategori,
+                                isExpanded: true,
+                                items: pilihan
+                                    .map((k) => DropdownMenuItem(
+                                        value: k, child: Text(k)))
+                                    .toList(),
+                                onChanged: (v) => setState(
+                                    () => d.kategori = v ?? d.kategori),
+                              ),
+                            ),
+                          ]),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                flex: 3,
+                                child: FilledButton.icon(
+                                  onPressed: () => _simpan(d),
+                                  icon: const Icon(Icons.check),
+                                  label: const Text('Simpan'),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                flex: 2,
+                                child: OutlinedButton(
+                                  onPressed: () => _abaikan(d),
+                                  child: const Text('Abaikan'),
+                                ),
+                              ),
+                            ],
+                          ),
+                          Align(
+                            alignment: Alignment.centerRight,
+                            child: TextButton(
+                              onPressed: () => _editDetail(d),
+                              child: const Text('Edit Detail'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
