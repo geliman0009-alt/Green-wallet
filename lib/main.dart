@@ -4651,290 +4651,419 @@ class Pengaturan extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final tema = Theme.of(context);
+    final redup = tema.brightness == Brightness.dark
+        ? const Color(0xFF9DB8AA)
+        : const Color(0xFF5F7A6B);
+
+    Widget ikonPastel(IconData ikon, Color warna, Color latar) =>
+        LingkaranIkonPastel(
+          ikon: ikon,
+          pasangan: PasanganWarna(warna, latar),
+          ukuran: 40,
+        );
+
+    Widget ubin({
+      required IconData ikon,
+      required Color warna,
+      required Color latar,
+      required String judul,
+      Widget? subjudul,
+      VoidCallback? onTap,
+    }) =>
+        ListTile(
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          leading: ikonPastel(ikon, warna, latar),
+          title: Text(judul,
+              style:
+                  const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
+          subtitle: subjudul,
+          trailing: onTap == null
+              ? null
+              : Icon(Icons.chevron_right, color: redup, size: 22),
+          onTap: onTap,
+        );
+
+    Widget ubinSaklar({
+      required IconData ikon,
+      required Color warna,
+      required Color latar,
+      required String judul,
+      String? subjudul,
+      required bool nilai,
+      required ValueChanged<bool> onChanged,
+    }) =>
+        SwitchListTile(
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          secondary: ikonPastel(ikon, warna, latar),
+          title: Text(judul,
+              style:
+                  const TextStyle(fontSize: 15.5, fontWeight: FontWeight.w600)),
+          subtitle: subjudul == null ? null : Text(subjudul),
+          value: nilai,
+          activeThumbColor: _hijau,
+          onChanged: onChanged,
+        );
+
+    Widget seksi(String judul, int indeks, List<Widget> isi) => Muncul(
+          indeks: indeks,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
+                child: Text(judul.toUpperCase(),
+                    style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1.1,
+                        color: redup)),
+              ),
+              Card(
+                margin: EdgeInsets.zero,
+                child: Column(children: isi),
+              ),
+            ],
+          ),
+        );
+
+    const garis = Divider(height: 1, indent: 72, endIndent: 16);
+
     return SafeArea(
       child: ListView(
         padding: const EdgeInsets.fromLTRB(18, 12, 18, 110),
         children: [
           const Text('Pengaturan',
-              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 18),
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 16),
+
+          // --- Profil: kartu sendiri, ketuk untuk ganti foto ---
           Muncul(
             indeks: 0,
-            child: Row(
-              children: [
-                AvatarProfil(
-                  bytes: fotoProfil,
-                  radius: 32,
-                  tampilBadgeKamera: true,
-                  onTap: () => _pilihFotoProfil(context),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+            child: Card(
+              margin: EdgeInsets.zero,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(26),
+                onTap: () => _pilihFotoProfil(context),
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: Row(
                     children: [
-                      Text(
-                          Cloud.pengguna?.displayName ??
-                              'Green Wallet',
-                          style: const TextStyle(
-                              fontSize: 20,
-                              fontWeight: FontWeight.bold)),
-                      Text(
-                          Cloud.pengguna?.email ??
-                              'Mode tamu — data hanya di HP ini',
-                          style:
-                              const TextStyle(color: Color(0xFF7FA08E))),
-                      Text(Cloud.status,
-                          style: const TextStyle(
-                              color: Color(0xFF7FA08E), fontSize: 12)),
+                      AvatarProfil(
+                        bytes: fotoProfil,
+                        radius: 36,
+                        tampilBadgeKamera: true,
+                        onTap: () => _pilihFotoProfil(context),
+                      ),
+                      const SizedBox(width: 16),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                                Cloud.pengguna?.displayName ?? 'Green Wallet',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    fontSize: 19,
+                                    fontWeight: FontWeight.bold)),
+                            const SizedBox(height: 2),
+                            Text(
+                                Cloud.pengguna?.email ??
+                                    'Mode tamu — data hanya di HP ini',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(color: redup, fontSize: 13)),
+                            const SizedBox(height: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 4),
+                              decoration: BoxDecoration(
+                                color: _hijau.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.cloud_done_rounded,
+                                      size: 14, color: _hijau),
+                                  const SizedBox(width: 5),
+                                  Flexible(
+                                    child: Text(Cloud.status,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                            color: _hijau,
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.w600)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Icon(Icons.chevron_right, color: redup),
                     ],
                   ),
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 22),
-          Muncul(
-            indeks: 1,
-            child: Card(
-              child: Column(
-                children: [
-                  ListTile(
-                    leading: const Icon(Icons.account_circle, color: _hijau),
-                    title: const Text('Foto Profil'),
-                    subtitle: Text(fotoProfil == null
-                        ? 'Tambah foto sendiri'
-                        : 'Ganti atau hapus foto'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _pilihFotoProfil(context),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.track_changes, color: _merah),
-                    title: const Text('Atur Anggaran Bulanan'),
-                    subtitle: ValueListenableBuilder<bool>(
-                      valueListenable: nominalTersembunyi,
-                      builder: (_, __, ___) => Text(anggaran > 0
-                          ? rpTampil(anggaran)
-                          : 'Belum diatur'),
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _dialogAnggaran(context),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  SwitchListTile(
-                    secondary: Icon(
-                        tersembunyi
-                            ? Icons.visibility_off_rounded
-                            : Icons.visibility_rounded,
-                        color: _hijau),
-                    title: const Text('Sembunyikan Nominal'),
-                    subtitle: Text(tersembunyi
-                        ? 'Saldo & transaksi tampil Rp \u2022\u2022\u2022\u2022'
-                        : 'Nominal tampil seperti biasa'),
-                    value: tersembunyi,
-                    activeThumbColor: _hijau,
-                    onChanged: ubahTersembunyi,
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  SwitchListTile(
-                    secondary:
-                        const Icon(Icons.dark_mode, color: Color(0xFF5B8DEF)),
-                    title: const Text('Mode Gelap'),
-                    value: gelap,
-                    activeThumbColor: _hijau,
-                    onChanged: ubahGelap,
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  SwitchListTile(
-                    secondary: const Icon(Icons.notifications,
-                        color: Color(0xFFF39A18)),
-                    title: const Text('Pengingat Harian'),
-                    subtitle: Text(notifikasi
-                        ? 'Setiap hari ${jamPengingat.format(context)} '
-                            '— catat pengeluaran'
-                        : 'Mati'),
-                    value: notifikasi,
-                    activeThumbColor: _hijau,
-                    onChanged: (v) => ubahNotifikasi(v),
-                  ),
-                  if (notifikasi) ...[
-                    ListTile(
-                      leading: const Icon(Icons.schedule,
-                          color: Color(0xFFF39A18)),
-                      title: const Text('Jam Pengingat'),
-                      subtitle: Text(jamPengingat.format(context)),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () async {
-                        final dipilih = await showTimePicker(
-                          context: context,
-                          initialTime: jamPengingat,
-                          helpText: 'Jam pengingat harian',
-                        );
-                        if (dipilih != null) {
-                          await ubahJamPengingat(dipilih);
-                        }
-                      },
-                    ),
-                    SwitchListTile(
-                      secondary: const Icon(Icons.warning_amber,
-                          color: Color(0xFFE9B91E)),
-                      title: const Text('Peringatan Anggaran'),
-                      subtitle: const Text(
-                          'Ingatkan pukul 08.00 bila anggaran '
-                          'bulan ini sudah 80% terpakai'),
-                      value: notifAnggaran,
-                      activeThumbColor: _hijau,
-                      onChanged: (v) => ubahNotifAnggaran(v),
-                    ),
-                    ListTile(
-                      leading: const Icon(Icons.notifications_active,
-                          color: _hijau),
-                      title: const Text('Uji Notifikasi'),
-                      subtitle: const Text(
-                          'Kirim notifikasi contoh sekarang'),
-                      onTap: () async {
-                        final ok = await Pengingat.tes();
-                        if (context.mounted) {
-                          ScaffoldMessenger.of(context)
-                              .showSnackBar(SnackBar(
-                                  content: Text(ok
-                                      ? 'Notifikasi tes terkirim, '
-                                          'cek bilah notifikasi HP.'
-                                      : 'Izin notifikasi ditolak. '
-                                          'Aktifkan di Pengaturan HP > '
-                                          'Aplikasi > Green Wallet > '
-                                          'Notifikasi.')));
-                        }
-                      },
-                    ),
-                  ],
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.savings, color: _hijau),
-                    title: const Text('Target Tabungan'),
-                    subtitle: const Text('Target, terkumpul, dan progres'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.push(
-                        context, ruteHalus(const HalamanTarget())),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.account_balance_wallet,
-                        color: Color(0xFF399BE5)),
-                    title: const Text('Rekening'),
-                    subtitle: const Text('Multi rekening dan saldonya'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () async {
-                      await Navigator.push(
-                          context,
-                          ruteHalus(HalamanRekening(
-                              data: data, muatUlang: muatUlang)));
-                      await muatUlang();
-                    },
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.handshake,
-                        color: Color(0xFFF39A18)),
-                    title: const Text('Hutang & Piutang'),
-                    subtitle: const Text('Catatan, jatuh tempo, dan lunas'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.push(
-                        context, ruteHalus(const HalamanHutang())),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.lock, color: _hijau),
-                    title: const Text('Keamanan'),
-                    subtitle: const Text('Kunci PIN dan biometrik'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => Navigator.push(
-                        context, ruteHalus(const HalamanKeamanan())),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.description,
-                        color: Color(0xFF399BE5)),
-                    title: const Text('Ekspor Laporan'),
-                    subtitle: const Text('CSV, PDF, atau Excel'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _pilihEkspor(context),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.cloud_sync,
-                        color: Color(0xFF25B985)),
-                    title: const Text('Sinkronkan Sekarang'),
-                    subtitle: Text(Cloud.pengguna == null
-                        ? 'Masuk dulu supaya catatan tersimpan di akun'
-                        : Cloud.status),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () async {
-                      await Cloud.sinkronkan();
-                      await muatUlang();
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text(Cloud.status)));
-                      }
-                    },
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.cloud_upload,
-                        color: Color(0xFF25B985)),
-                    title: const Text('Cadangan Data'),
-                    subtitle: const Text('Salinan data lokal'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _backup(context),
-                  ),
-                  const Divider(height: 1, indent: 56),
-                  ListTile(
-                    leading: const Icon(Icons.info, color: Color(0xFF7FA08E)),
-                    title: const Text('Tentang Aplikasi'),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => showAboutDialog(
-                      context: context,
-                      applicationName: 'Green Wallet',
-                      applicationVersion: '1.2.0',
-                      applicationIcon: const Icon(
-                          Icons.account_balance_wallet,
-                          color: _hijau,
-                          size: 44),
-                      children: const [
-                        Text('Catatan keuangan harian lebih mudah & '
-                            'terorganisir. Masuk Google menyimpan catatan '
-                            'di akunmu dan tetap bisa tanpa internet; '
-                            'pindai struk dibaca otomatis di perangkat.'),
-                      ],
-                    ),
-                  ),
-                ],
               ),
             ),
           ),
           const SizedBox(height: 22),
+
+          seksi('Akun', 1, [
+            ubin(
+              ikon: Icons.account_circle_rounded,
+              warna: const Color(0xFF16B65B),
+              latar: const Color(0xFFDDF4E9),
+              judul: 'Foto Profil',
+              subjudul: Text(fotoProfil == null
+                  ? 'Tambah foto sendiri'
+                  : 'Ganti atau hapus foto'),
+              onTap: () => _pilihFotoProfil(context),
+            ),
+            garis,
+            ubin(
+              ikon: Icons.cloud_sync_rounded,
+              warna: const Color(0xFF25B985),
+              latar: const Color(0xFFDDF4E9),
+              judul: 'Sinkronkan Sekarang',
+              subjudul: Text(Cloud.pengguna == null
+                  ? 'Masuk dulu supaya catatan tersimpan di akun'
+                  : Cloud.status),
+              onTap: () async {
+                await Cloud.sinkronkan();
+                await muatUlang();
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context)
+                      .showSnackBar(SnackBar(content: Text(Cloud.status)));
+                }
+              },
+            ),
+          ]),
+          const SizedBox(height: 20),
+
+          seksi('Tampilan & Privasi', 2, [
+            ubinSaklar(
+              ikon: tersembunyi
+                  ? Icons.visibility_off_rounded
+                  : Icons.visibility_rounded,
+              warna: const Color(0xFF9671D7),
+              latar: const Color(0xFFECE5F7),
+              judul: 'Sembunyikan Nominal',
+              subjudul: tersembunyi
+                  ? 'Saldo & transaksi tampil Rp ••••'
+                  : 'Nominal tampil seperti biasa',
+              nilai: tersembunyi,
+              onChanged: ubahTersembunyi,
+            ),
+            garis,
+            ubinSaklar(
+              ikon: Icons.dark_mode_rounded,
+              warna: const Color(0xFF5B8DEF),
+              latar: const Color(0xFFDEE9FD),
+              judul: 'Mode Gelap',
+              nilai: gelap,
+              onChanged: ubahGelap,
+            ),
+          ]),
+          const SizedBox(height: 20),
+
+          seksi('Pengingat', 3, [
+            ubinSaklar(
+              ikon: Icons.notifications_rounded,
+              warna: const Color(0xFFF39A18),
+              latar: const Color(0xFFFCE9C8),
+              judul: 'Pengingat Harian',
+              subjudul: notifikasi
+                  ? 'Setiap hari ${jamPengingat.format(context)} '
+                      '— catat pengeluaran'
+                  : 'Mati',
+              nilai: notifikasi,
+              onChanged: (v) => ubahNotifikasi(v),
+            ),
+            if (notifikasi) ...[
+              garis,
+              ubin(
+                ikon: Icons.schedule_rounded,
+                warna: const Color(0xFFF39A18),
+                latar: const Color(0xFFFCE9C8),
+                judul: 'Jam Pengingat',
+                subjudul: Text(jamPengingat.format(context)),
+                onTap: () async {
+                  final dipilih = await showTimePicker(
+                    context: context,
+                    initialTime: jamPengingat,
+                    helpText: 'Jam pengingat harian',
+                  );
+                  if (dipilih != null) {
+                    await ubahJamPengingat(dipilih);
+                  }
+                },
+              ),
+              garis,
+              ubinSaklar(
+                ikon: Icons.warning_amber_rounded,
+                warna: const Color(0xFFE9B91E),
+                latar: const Color(0xFFFBF3D0),
+                judul: 'Peringatan Anggaran',
+                subjudul: 'Ingatkan pukul 08.00 bila anggaran '
+                    'bulan ini sudah 80% terpakai',
+                nilai: notifAnggaran,
+                onChanged: (v) => ubahNotifAnggaran(v),
+              ),
+              garis,
+              ubin(
+                ikon: Icons.notifications_active_rounded,
+                warna: const Color(0xFF16B65B),
+                latar: const Color(0xFFDDF4E9),
+                judul: 'Uji Notifikasi',
+                subjudul: const Text('Kirim notifikasi contoh sekarang'),
+                onTap: () async {
+                  final ok = await Pengingat.tes();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                        content: Text(ok
+                            ? 'Notifikasi tes terkirim, '
+                                'cek bilah notifikasi HP.'
+                            : 'Izin notifikasi ditolak. '
+                                'Aktifkan di Pengaturan HP > '
+                                'Aplikasi > Green Wallet > '
+                                'Notifikasi.')));
+                  }
+                },
+              ),
+            ],
+          ]),
+          const SizedBox(height: 20),
+
+          seksi('Keuangan', 4, [
+            ubin(
+              ikon: Icons.track_changes_rounded,
+              warna: const Color(0xFFFF6B5E),
+              latar: const Color(0xFFF8E2E7),
+              judul: 'Atur Anggaran Bulanan',
+              subjudul: ValueListenableBuilder<bool>(
+                valueListenable: nominalTersembunyi,
+                builder: (_, __, ___) =>
+                    Text(anggaran > 0 ? rpTampil(anggaran) : 'Belum diatur'),
+              ),
+              onTap: () => _dialogAnggaran(context),
+            ),
+            garis,
+            ubin(
+              ikon: Icons.savings_rounded,
+              warna: const Color(0xFF16B65B),
+              latar: const Color(0xFFDDF4E9),
+              judul: 'Target Tabungan',
+              subjudul: const Text('Target, terkumpul, dan progres'),
+              onTap: () =>
+                  Navigator.push(context, ruteHalus(const HalamanTarget())),
+            ),
+            garis,
+            ubin(
+              ikon: Icons.account_balance_wallet_rounded,
+              warna: const Color(0xFF399BE5),
+              latar: const Color(0xFFDDEFFA),
+              judul: 'Rekening',
+              subjudul: const Text('Multi rekening dan saldonya'),
+              onTap: () async {
+                await Navigator.push(
+                    context,
+                    ruteHalus(
+                        HalamanRekening(data: data, muatUlang: muatUlang)));
+                await muatUlang();
+              },
+            ),
+            garis,
+            ubin(
+              ikon: Icons.handshake_rounded,
+              warna: const Color(0xFFF39A18),
+              latar: const Color(0xFFFCE9C8),
+              judul: 'Hutang & Piutang',
+              subjudul: const Text('Catatan, jatuh tempo, dan lunas'),
+              onTap: () =>
+                  Navigator.push(context, ruteHalus(const HalamanHutang())),
+            ),
+          ]),
+          const SizedBox(height: 20),
+
+          seksi('Keamanan & Data', 5, [
+            ubin(
+              ikon: Icons.lock_rounded,
+              warna: const Color(0xFF9671D7),
+              latar: const Color(0xFFECE5F7),
+              judul: 'Keamanan',
+              subjudul: const Text('Kunci PIN dan biometrik'),
+              onTap: () => Navigator.push(
+                  context, ruteHalus(const HalamanKeamanan())),
+            ),
+            garis,
+            ubin(
+              ikon: Icons.description_rounded,
+              warna: const Color(0xFF399BE5),
+              latar: const Color(0xFFDDEFFA),
+              judul: 'Ekspor Laporan',
+              subjudul: const Text('CSV, PDF, atau Excel'),
+              onTap: () => _pilihEkspor(context),
+            ),
+            garis,
+            ubin(
+              ikon: Icons.cloud_upload_rounded,
+              warna: const Color(0xFF25B985),
+              latar: const Color(0xFFDDF4E9),
+              judul: 'Cadangan Data',
+              subjudul: const Text('Salinan data lokal'),
+              onTap: () => _backup(context),
+            ),
+            garis,
+            ubin(
+              ikon: Icons.info_rounded,
+              warna: const Color(0xFF7FA08E),
+              latar: const Color(0xFFE6ECE8),
+              judul: 'Tentang Aplikasi',
+              onTap: () => showAboutDialog(
+                context: context,
+                applicationName: 'Green Wallet',
+                applicationVersion: '1.2.0',
+                applicationIcon: const Icon(Icons.account_balance_wallet,
+                    color: _hijau, size: 44),
+                children: const [
+                  Text('Catatan keuangan harian lebih mudah & '
+                      'terorganisir. Masuk Google menyimpan catatan '
+                      'di akunmu dan tetap bisa tanpa internet; '
+                      'pindai struk dibaca otomatis di perangkat.'),
+                ],
+              ),
+            ),
+          ]),
+          const SizedBox(height: 24),
           Muncul(
-            indeks: 2,
-            child: FilledButton(
+            indeks: 6,
+            child: FilledButton.icon(
               onPressed: keluar,
+              icon: const Icon(Icons.logout_rounded, size: 20),
               style: FilledButton.styleFrom(
-                backgroundColor: Theme.of(context).colorScheme.surface,
-                foregroundColor: _hijau,
+                backgroundColor: tema.colorScheme.surface,
+                foregroundColor: _merah,
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(18)),
               ),
-              child: Text(Cloud.pengguna == null ? 'Keluar' : 'Keluar dari Akun',
-                  style:
-                      TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+              label: Text(
+                  Cloud.pengguna == null ? 'Keluar' : 'Keluar dari Akun',
+                  style: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.bold)),
             ),
           ),
         ],
       ),
     );
   }
-
 
   Future<void> _pilihFotoProfil(BuildContext context) async {
     final aksi = await showModalBottomSheet<String>(
