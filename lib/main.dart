@@ -415,290 +415,6 @@ class Transaksi {
 // ---------------------------------------------------------------- database
 
 
-// ------------------------------------------------- baca notifikasi HP
-/// Deteksi transaksi dari notifikasi bank/e-wallet.
-///
-/// PRIVASI: layanan Android (NotificationListenerService) hanya
-/// meneruskan notifikasi dari daftar aplikasi keuangan di bawah,
-/// hanya bila fitur dinyalakan pengguna DAN izin akses notifikasi
-/// diaktifkan manual di Pengaturan HP. Isi mentah antrean hanya
-/// tersimpan lokal di HP (maks 50, kedaluwarsa 7 hari), tidak
-/// pernah dikirim ke cloud. Hasil parse TIDAK disimpan otomatis:
-/// pengguna wajib memeriksa dan menekan Simpan sendiri.
-const _saluranNotif = MethodChannel('green_wallet/notifikasi_transaksi');
-
-const aplikasiKeuangan = <String, String>{
-  'com.bca': 'BCA mobile',
-  'com.bca.mybca.omni.android': 'myBCA',
-  'id.co.bri.brimo': 'BRImo',
-  'id.bmri.livin': "Livin' by Mandiri",
-  'id.co.bni.wondr': 'wondr by BNI',
-  'src.com.bni': 'BNI Mobile',
-  'id.co.bsi.mobile': 'BSI Mobile',
-  'com.btpn.dc': 'Jenius',
-  'com.bcadigital.blu': 'blu by BCA Digital',
-  'id.co.seabank.digitalbank': 'SeaBank',
-  'com.jago.digitalBanking': 'Bank Jago',
-  'com.alloapp.yump': 'Allo Bank',
-  'id.dana': 'DANA',
-  'ovo.id': 'OVO',
-  'com.gojek.gopay': 'GoPay',
-  'com.gojek.app': 'Gojek/GoPay',
-  'com.shopeepay.id': 'ShopeePay',
-  'com.shopee.id': 'Shopee/ShopeePay',
-  'com.telkom.mwallet': 'LinkAja',
-  'id.flip': 'Flip',
-  'com.kredivo.android': 'Kredivo',
-  'com.akulaku.android': 'Akulaku',
-};
-
-class NotifMasuk {
-  NotifMasuk({required this.id, required this.paket, required this.app,
-    required this.judul, required this.isi, required this.waktu});
-  final String id;
-  final String paket;
-  final String app;
-  final String judul;
-  final String isi;
-  final DateTime waktu;
-  String get teks => '$judul. $isi'.trim();
-}
-
-class DrafNotif {
-  DrafNotif({required this.notif, required this.jenis,
-    required this.jumlah, required this.kategori,
-    required this.merchant, required this.catatan});
-  final NotifMasuk notif;
-  String jenis;
-  final int jumlah; // sen
-  String kategori;
-  final String merchant;
-  final String catatan;
-  Transaksi keTransaksi() => Transaksi(
-        jenis: jenis, jumlah: jumlah, kategori: kategori,
-        catatan: catatan, tanggal: notif.waktu);
-}
-
-/// Parser notifikasi transaksi Indonesia. Mengembalikan null bila
-/// bukan transaksi yang jelas (OTP, promo, info saldo, arah tidak
-/// jelas) supaya tidak mengotori antrean konfirmasi.
-class ParserNotif {
-  static final _otpPromo = RegExp(
-      r'\b(otp|kode verifikasi|kode rahasia|jangan (bagikan|berikan)|'
-      r'promo|diskon|cashback hingga|voucher|hadiah|undian|'
-      r'pinjaman|limit kredit|tawaran)\b',
-      caseSensitive: false);
-  static final _masuk = RegExp(
-      r'(diterima|masuk ke|kredit|dana masuk|transfer masuk|'
-      r'top ?up (berhasil|sukses)|isi saldo|refund|pengembalian dana|'
-      r'gaji|salary|thr|bonus masuk|cashback diterima|'
-      r'saldo bertambah|bertambah sebesar)',
-      caseSensitive: false);
-  static final _keluar = RegExp(
-      r'(pembayaran|berhasil bayar|bayar|debet|debit|'
-      r'transfer ke|kirim uang|mengirim|tarik tunai|penarikan|'
-      r'qris|pembelian|belanja|top ?up (ke|dari)|isi pulsa|'
-      r'saldo berkurang|berkurang sebesar|transaksi berhasil)',
-      caseSensitive: false);
-
-  /// "50.000" / "50,000" / "50.000,00" / "50000" -> sen.
-  static int? _keSen(String mentah) {
-    var t = mentah.trim();
-    // Desimal sen di ekor: ,00 atau .00 sesudah grup ribuan.
-    final des = RegExp(r'^(.*)[.,](\d{2})$').firstMatch(t);
-    var sen = 0;
-    if (des != null && RegExp(r'[.,]\d{3}').hasMatch(des.group(1)!)) {
-      sen = int.parse(des.group(2)!);
-      t = des.group(1)!;
-    }
-    final digit = t.replaceAll(RegExp(r'[.,]'), '');
-    if (!RegExp(r'^\d+$').hasMatch(digit)) return null;
-    final rupiah = int.tryParse(digit);
-    if (rupiah == null || rupiah <= 0) return null;
-    final hasil = rupiah * 100 + sen;
-    return hasil > _maksSen ? null : hasil;
-  }
-
-  static int? _nominal(String teks) {
-    final pola = RegExp(
-        r'(?:rp|idr)\s*([0-9]{1,3}(?:[.,][0-9]{3})+(?:[.,][0-9]{2})?|'
-        r'[0-9]+(?:[.,][0-9]{2})?)',
-        caseSensitive: false);
-    int? pilihan;
-    for (final m in pola.allMatches(teks)) {
-      final sebelum = teks
-          .substring(math.max(0, m.start - 28), m.start)
-          .toLowerCase();
-      // Lewati nominal saldo/sisa, itu bukan nominal transaksi.
-      if (RegExp(r'(saldo|sisa|balance)\D{0,14}$').hasMatch(sebelum)) {
-        continue;
-      }
-      pilihan ??= _keSen(m.group(1)!);
-      if (pilihan != null) return pilihan;
-    }
-    return null;
-  }
-
-  static String _merchant(String teks, String app) {
-    final pola = [
-      RegExp(r'(?:ke|di|dari|merchant|tujuan|penerima|pengirim|untuk)\s*[:\-]?\s*'
-          r'([A-Za-z0-9&.\- ]{3,40}?)(?=\s+(?:sebesar|rp|idr|pada|tanggal|berhasil|sukses|saldo|ref|no\.|dengan)\b|[.,;|]|$)',
-          caseSensitive: false),
-    ];
-    for (final p in pola) {
-      final m = p.firstMatch(teks);
-      if (m != null) {
-        final nama = m.group(1)!.trim().replaceAll(RegExp(r'\s+'), ' ');
-        if (nama.length >= 3 &&
-            !RegExp(r'^(rekening|saldo|akun|anda|kamu)$',
-                    caseSensitive: false)
-                .hasMatch(nama)) {
-          return nama;
-        }
-      }
-    }
-    return app;
-  }
-
-  static String _kategori(String teks, String jenis) {
-    final t = teks.toLowerCase();
-    bool ada(List<String> k) => k.any(t.contains);
-    if (jenis == 'pemasukan') {
-      if (ada(['gaji', 'salary', 'thr'])) return 'Gaji';
-      if (ada(['bonus', 'cashback', 'refund'])) return 'Bonus';
-      if (ada(['transfer', 'diterima', 'kiriman'])) {
-        return 'Transfer Masuk';
-      }
-      return 'Lainnya';
-    }
-    if (ada(['makan', 'resto', 'kopi', 'coffee', 'gofood', 'grabfood',
-        'shopeefood', 'kuliner', 'warung', 'cafe', 'kafe'])) {
-      return 'Makanan & Minuman';
-    }
-    if (ada(['grab', 'gojek', 'ojek', 'pertamina', 'bensin', 'bbm',
-        'parkir', 'tol ', 'kai', 'tiket', 'transport'])) {
-      return 'Transportasi';
-    }
-    if (ada(['pln', 'listrik', 'pdam', 'internet', 'wifi', 'pulsa',
-        'bpjs', 'tagihan', 'token'])) {
-      return 'Tagihan';
-    }
-    if (ada(['apotek', 'klinik', 'rumah sakit', 'dokter', 'obat'])) {
-      return 'Kesehatan';
-    }
-    if (ada(['shopee', 'tokopedia', 'lazada', 'belanja', 'toko'])) {
-      return 'Belanja';
-    }
-    if (ada(['sekolah', 'kuliah', 'kursus', 'spp'])) return 'Pendidikan';
-    if (ada(['bioskop', 'film', 'game', 'netflix', 'spotify'])) {
-      return 'Hiburan';
-    }
-    return 'Lainnya';
-  }
-
-  static DrafNotif? parse(NotifMasuk n) {
-    final teks = n.teks;
-    if (_otpPromo.hasMatch(teks)) return null;
-    final jumlah = _nominal(teks);
-    if (jumlah == null || jumlah < 100) return null; // < Rp1 abaikan
-    final masuk = _masuk.hasMatch(teks);
-    final keluar = _keluar.hasMatch(teks);
-    if (!masuk && !keluar) return null;
-    // "top up" dari sisi bank = keluar, dari e-wallet = masuk:
-    // kata masuk/keluar lain yang menentukan; bila dua-duanya ada,
-    // utamakan frasa yang muncul lebih dulu di teks.
-    String jenis;
-    if (masuk && keluar) {
-      jenis = _masuk.firstMatch(teks)!.start <=
-              _keluar.firstMatch(teks)!.start
-          ? 'pemasukan'
-          : 'pengeluaran';
-    } else {
-      jenis = masuk ? 'pemasukan' : 'pengeluaran';
-    }
-    final merchant = _merchant(teks, n.app);
-    return DrafNotif(
-      notif: n,
-      jenis: jenis,
-      jumlah: jumlah,
-      kategori: _kategori(teks, jenis),
-      merchant: merchant,
-      catatan: '$merchant (${n.app})',
-    );
-  }
-}
-
-/// Jembatan ke layanan Android. Semua gagal-aman: di perangkat/
-/// build tanpa layanan, fitur tampil mati, aplikasi tetap jalan.
-class BacaNotif {
-  static Future<({bool izin, bool aktif})> status() async {
-    try {
-      final r = await _saluranNotif.invokeMapMethod<String, dynamic>(
-          'status');
-      return (
-        izin: r?['izin'] == true,
-        aktif: r?['aktif'] == true,
-      );
-    } catch (_) {
-      return (izin: false, aktif: false);
-    }
-  }
-
-  static Future<void> aturAktif(bool aktif) async {
-    try {
-      await _saluranNotif.invokeMethod('aturAktif', {'aktif': aktif});
-    } catch (_) {}
-  }
-
-  static Future<void> bukaPengaturanAkses() async {
-    try {
-      await _saluranNotif.invokeMethod('bukaPengaturan');
-    } catch (_) {}
-  }
-
-  static Future<List<NotifMasuk>> ambilAntrean() async {
-    try {
-      final mentah =
-          await _saluranNotif.invokeMethod<String>('ambilAntrean');
-      if (mentah == null || mentah.isEmpty) return [];
-      final daftar = jsonDecode(mentah) as List<dynamic>;
-      final batas = DateTime.now().subtract(const Duration(days: 7));
-      return daftar
-          .whereType<Map<String, dynamic>>()
-          .map((m) => NotifMasuk(
-                id: '${m['id'] ?? ''}',
-                paket: '${m['paket'] ?? ''}',
-                app: aplikasiKeuangan['${m['paket']}'] ??
-                    '${m['app'] ?? 'Aplikasi keuangan'}',
-                judul: '${m['judul'] ?? ''}',
-                isi: '${m['isi'] ?? ''}',
-                waktu: DateTime.fromMillisecondsSinceEpoch(
-                    (m['waktu'] as num?)?.toInt() ?? 0),
-              ))
-          .where((n) =>
-              n.id.isNotEmpty &&
-              aplikasiKeuangan.containsKey(n.paket) &&
-              n.waktu.isAfter(batas))
-          .toList()
-        ..sort((a, b) => b.waktu.compareTo(a.waktu));
-    } catch (_) {
-      return [];
-    }
-  }
-
-  static Future<void> hapus(String id) async {
-    try {
-      await _saluranNotif.invokeMethod('hapus', {'id': id});
-    } catch (_) {}
-  }
-
-  static Future<void> kosongkan() async {
-    try {
-      await _saluranNotif.invokeMethod('kosongkan');
-    } catch (_) {}
-  }
-}
-
 // ---------------------------------------------------------------- pengingat
 /// Notifikasi lokal beneran (bukan toggle pajangan): pengingat
 /// harian catat pengeluaran + peringatan anggaran bulan ini.
@@ -903,8 +619,6 @@ class Db {
         )''');
         await db.execute(
             'CREATE TABLE pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
-        await db.execute('''CREATE TABLE notif_diproses(
-          id TEXT PRIMARY KEY, waktu INTEGER NOT NULL)''');
         await db.execute('''CREATE TABLE pocket(
           id INTEGER PRIMARY KEY AUTOINCREMENT, jenis TEXT NOT NULL,
           nama TEXT NOT NULL, ikon TEXT NOT NULL, warna INTEGER NOT NULL,
@@ -914,8 +628,6 @@ class Db {
       onUpgrade: (db, lama, baru) async {
         await db.execute(
             'CREATE TABLE IF NOT EXISTS pengaturan(kunci TEXT PRIMARY KEY, nilai TEXT)');
-        await db.execute('''CREATE TABLE IF NOT EXISTS notif_diproses(
-          id TEXT PRIMARY KEY, waktu INTEGER NOT NULL)''');
         await db.execute('''CREATE TABLE IF NOT EXISTS pocket(
           id INTEGER PRIMARY KEY AUTOINCREMENT, jenis TEXT NOT NULL,
           nama TEXT NOT NULL, ikon TEXT NOT NULL, warna INTEGER NOT NULL,
@@ -1086,11 +798,9 @@ class Db {
     final d = await db;
     await d.delete('transaksi');
     await d.delete('pocket');
-    await d.delete('notif_diproses');
-    await BacaNotif.kosongkan();
     pocketCache = [];
     await d.delete('pengaturan',
-        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         whereArgs: [
           'anggaran',
           'notifikasi',
@@ -1103,7 +813,6 @@ class Db {
           'foto_profil_base64',
           'foto_profil_cap',
           'foto_profil_terhapus',
-          'baca_notif',
           'fitur_target_json',
           'fitur_rekening_json',
           'fitur_hutang_json',
@@ -1114,28 +823,6 @@ class Db {
         ]);
     // Akun berikutnya/tamu mulai dari bawaan: nominal tersembunyi.
     nominalTersembunyi.value = true;
-  }
-
-  /// Hash notifikasi yang sudah dikonfirmasi/diabaikan, supaya
-  /// notifikasi yang sama tidak muncul lagi. Hanya lokal.
-  static Future<Set<String>> notifDiproses() async {
-    final d = await db;
-    final batas = DateTime.now()
-        .subtract(const Duration(days: 30))
-        .millisecondsSinceEpoch;
-    await d.delete('notif_diproses',
-        where: 'waktu < ?', whereArgs: [batas]);
-    final rows = await d.query('notif_diproses', columns: ['id']);
-    return rows.map((r) => '${r['id']}').toSet();
-  }
-
-  static Future<void> tandaiNotifDiproses(String id) async {
-    final d = await db;
-    await d.insert(
-        'notif_diproses',
-        {'id': id, 'waktu': DateTime.now().millisecondsSinceEpoch},
-        conflictAlgorithm: ConflictAlgorithm.replace);
-    await BacaNotif.hapus(id);
   }
 
   static Future<List<Transaksi>> semua() async {
@@ -2326,7 +2013,7 @@ PasanganWarna pasanganKategori(String k, [String? jenis]) {
 /// warna-warni; aktif/terpilih = lingkaran solid warna kategori +
 /// glyph putih + bayangan berwarna (seperti ikon minuman terpilih
 /// di referensi). Dipakai konsisten di grid kategori, daftar
-/// transaksi, detail kategori, diagram, dan konfirmasi notifikasi.
+/// transaksi, detail kategori, dan diagram.
 class LingkaranIkonPastel extends StatelessWidget {
   const LingkaranIkonPastel({
     super.key,
@@ -3081,9 +2768,6 @@ class _KerangkaState extends State<Kerangka> {
   TimeOfDay _jamPengingat = const TimeOfDay(hour: 20, minute: 0);
   bool _notifAnggaran = true;
   bool _tersembunyi = true;
-  bool _bacaNotif = false;
-  bool _izinNotif = false;
-  List<DrafNotif> _drafNotif = [];
   Uint8List? _fotoProfil;
 
   @override
@@ -3105,27 +2789,6 @@ class _KerangkaState extends State<Kerangka> {
     final notifAnggaran = await Db.ambilPengaturan('notif_anggaran');
     final tersembunyi = await Db.ambilPengaturan('nominal_tersembunyi');
     final foto = await Db.ambilFotoProfil();
-    final bacaNotif = await Db.ambilPengaturan('baca_notif') == '1';
-    await BacaNotif.aturAktif(bacaNotif);
-    final statusNotif = await BacaNotif.status();
-    var drafNotif = <DrafNotif>[];
-    if (bacaNotif && statusNotif.izin) {
-      final diproses = await Db.notifDiproses();
-      final terlihat = <String>{};
-      for (final n in await BacaNotif.ambilAntrean()) {
-        if (diproses.contains(n.id)) continue;
-        final draf = ParserNotif.parse(n);
-        if (draf == null) continue;
-        // Dedupe antar-app: bank + e-wallet sering memberi tahu
-        // transaksi yang sama. Kunci: jenis+nominal+merchant
-        // dalam jendela 10 menit yang sama.
-        final kunci = '${draf.jenis}|${draf.jumlah}|'
-            '${draf.merchant.toLowerCase()}|'
-            '${n.waktu.millisecondsSinceEpoch ~/ 600000}';
-        if (!terlihat.add(kunci)) continue;
-        drafNotif.add(draf);
-      }
-    }
     if (!mounted) return;
     setState(() {
       _semua = data;
@@ -3140,9 +2803,6 @@ class _KerangkaState extends State<Kerangka> {
       _notifAnggaran = notifAnggaran != '0';
       _tersembunyi = tersembunyi != '0';
       nominalTersembunyi.value = _tersembunyi;
-      _bacaNotif = bacaNotif;
-      _izinNotif = statusNotif.izin;
-      _drafNotif = drafNotif;
       _fotoProfil = foto.terhapus ? null : decodeFotoProfil(foto.base64);
       _memuat = false;
     });
@@ -3194,66 +2854,6 @@ class _KerangkaState extends State<Kerangka> {
     setState(() => _tersembunyi = v);
     nominalTersembunyi.value = v;
     await Db.simpanPengaturan('nominal_tersembunyi', v ? '1' : '0');
-  }
-
-  Future<void> _ubahBacaNotif(bool v) async {
-    if (v) {
-      final yakin = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Baca notifikasi transaksi?'),
-          content: const Text(
-              'Green Wallet akan membaca notifikasi HANYA dari '
-              'aplikasi bank/dompet digital (BCA, BRI, Mandiri, BNI, '
-              'DANA, OVO, GoPay, ShopeePay, dll) untuk mendeteksi '
-              'nominal transaksi.\n\n'
-              'Isi notifikasi hanya tersimpan lokal di HP ini, '
-              'tidak dikirim ke internet, dan TIDAK disimpan otomatis '
-              '— kamu tetap memeriksa dan menekan Simpan sendiri.\n\n'
-              'Android akan membuka Pengaturan Akses Notifikasi; '
-              'aktifkan Green Wallet di sana. Matikan kapan saja '
-              'dari Pengaturan aplikasi ini.'),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Batal')),
-            FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Lanjut ke Pengaturan HP')),
-          ],
-        ),
-      );
-      if (yakin != true || !mounted) return;
-      setState(() => _bacaNotif = true);
-      await Db.simpanPengaturan('baca_notif', '1', keCloud: false);
-      await BacaNotif.aturAktif(true);
-      await BacaNotif.bukaPengaturanAkses();
-    } else {
-      setState(() {
-        _bacaNotif = false;
-        _drafNotif = [];
-      });
-      await Db.simpanPengaturan('baca_notif', '0', keCloud: false);
-      await BacaNotif.aturAktif(false);
-      await BacaNotif.kosongkan();
-    }
-    if (mounted) _muat();
-  }
-
-  Future<void> _bukaKonfirmasiNotif() async {
-    if (_drafNotif.isEmpty) return;
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => KonfirmasiNotif(
-        draf: _drafNotif,
-        selesai: () {
-          if (mounted) _muat();
-        },
-      ),
-    );
-    if (mounted) _muat();
   }
 
   void _pilihBulan(DateTime bulan) {
@@ -3349,11 +2949,6 @@ class _KerangkaState extends State<Kerangka> {
         fotoProfil: _fotoProfil,
         ubahFotoProfil: _ubahFotoProfil,
         muatUlang: _muat,
-        bacaNotif: _bacaNotif,
-        izinNotif: _izinNotif,
-        jumlahDrafNotif: _drafNotif.length,
-        ubahBacaNotif: _ubahBacaNotif,
-        bukaKonfirmasiNotif: _bukaKonfirmasiNotif,
       ),
     ];
 
@@ -3362,38 +2957,6 @@ class _KerangkaState extends State<Kerangka> {
           ? const Center(child: CircularProgressIndicator(color: _hijau))
           : Column(
               children: [
-                if (_drafNotif.isNotEmpty)
-                  SafeArea(
-                    bottom: false,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-                      child: Material(
-                        color: _kartuGelap,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(24),
-                          side: BorderSide(
-                              color: _mint.withValues(alpha: 0.35)),
-                        ),
-                        child: ListTile(
-                          leading: const Icon(
-                              Icons.notifications_active,
-                              color: _mint),
-                          title: Text(
-                              '${_drafNotif.length} transaksi dari '
-                              'notifikasi menunggu konfirmasi',
-                              style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold)),
-                          subtitle: const Text(
-                              'Periksa dulu — belum tersimpan',
-                              style: TextStyle(color: Colors.white70)),
-                          trailing: const Icon(Icons.chevron_right,
-                              color: Colors.white),
-                          onTap: _bukaKonfirmasiNotif,
-                        ),
-                      ),
-                    ),
-                  ),
                 Expanded(
                   child: AnimatedSwitcher(
               duration: const Duration(milliseconds: 380),
@@ -5067,11 +4630,6 @@ class Pengaturan extends StatelessWidget {
     required this.fotoProfil,
     required this.ubahFotoProfil,
     required this.muatUlang,
-    required this.bacaNotif,
-    required this.izinNotif,
-    required this.jumlahDrafNotif,
-    required this.ubahBacaNotif,
-    required this.bukaKonfirmasiNotif,
   });
   final bool gelap;
   final ValueChanged<bool> ubahGelap;
@@ -5090,11 +4648,6 @@ class Pengaturan extends StatelessWidget {
   final Uint8List? fotoProfil;
   final Future<void> Function(Uint8List?) ubahFotoProfil;
   final Future<void> Function() muatUlang;
-  final bool bacaNotif;
-  final bool izinNotif;
-  final int jumlahDrafNotif;
-  final Future<void> Function(bool) ubahBacaNotif;
-  final VoidCallback bukaKonfirmasiNotif;
 
   @override
   Widget build(BuildContext context) {
@@ -5256,45 +4809,6 @@ class Pengaturan extends StatelessWidget {
                       },
                     ),
                   ],
-                  const Divider(height: 1, indent: 56),
-                  SwitchListTile(
-                    secondary: const Icon(Icons.mark_email_unread,
-                        color: Color(0xFF14B8A6)),
-                    title: const Text('Deteksi dari Notifikasi'),
-                    subtitle: Text(!bacaNotif
-                        ? 'Baca notifikasi bank/dompet digital, konfirmasi '
-                            'manual sebelum simpan'
-                        : izinNotif
-                            ? 'Aktif — hanya aplikasi bank/dompet digital, '
-                                'tersimpan lokal'
-                            : 'Izin akses notifikasi belum aktif '
-                                'di Pengaturan HP'),
-                    value: bacaNotif,
-                    activeThumbColor: _hijau,
-                    onChanged: (v) => ubahBacaNotif(v),
-                  ),
-                  if (bacaNotif && !izinNotif)
-                    ListTile(
-                      leading: const Icon(Icons.settings_applications,
-                          color: Color(0xFF14B8A6)),
-                      title: const Text('Aktifkan Akses Notifikasi'),
-                      subtitle: const Text(
-                          'Buka Pengaturan HP, nyalakan Green Wallet'),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => BacaNotif.bukaPengaturanAkses(),
-                    ),
-                  if (jumlahDrafNotif > 0)
-                    ListTile(
-                      leading: const Icon(Icons.fact_check,
-                          color: _hijau),
-                      title: Text(
-                          '$jumlahDrafNotif transaksi menunggu '
-                          'konfirmasi'),
-                      subtitle: const Text(
-                          'Periksa nominalnya, belum tersimpan'),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: bukaKonfirmasiNotif,
-                    ),
                   const Divider(height: 1, indent: 56),
                   ListTile(
                     leading: const Icon(Icons.savings, color: _hijau),
@@ -7339,247 +6853,6 @@ class _LayarKunciState extends State<LayarKunci> {
               ],
             ]),
           ),
-        ),
-      ),
-    );
-  }
-}
-
-// ------------------------------------------------ konfirmasi notifikasi
-/// Lembar konfirmasi draf dari notifikasi. TIDAK ada yang tersimpan
-/// sebelum pengguna menekan Simpan di sini (atau di formulir edit).
-class KonfirmasiNotif extends StatefulWidget {
-  const KonfirmasiNotif(
-      {super.key, required this.draf, required this.selesai});
-  final List<DrafNotif> draf;
-  final VoidCallback selesai;
-  @override
-  State<KonfirmasiNotif> createState() => _KonfirmasiNotifState();
-}
-
-class _KonfirmasiNotifState extends State<KonfirmasiNotif> {
-  late List<DrafNotif> _daftar;
-
-  @override
-  void initState() {
-    super.initState();
-    _daftar = List.of(widget.draf);
-  }
-
-  Future<void> _simpan(DrafNotif d) async {
-    await Db.simpan(d.keTransaksi());
-    await Db.tandaiNotifDiproses(d.notif.id);
-    if (!mounted) return;
-    setState(() => _daftar.remove(d));
-    widget.selesai();
-    if (_daftar.isEmpty && mounted) Navigator.pop(context);
-  }
-
-  Future<void> _abaikan(DrafNotif d) async {
-    await Db.tandaiNotifDiproses(d.notif.id);
-    if (!mounted) return;
-    setState(() => _daftar.remove(d));
-    widget.selesai();
-    if (_daftar.isEmpty && mounted) Navigator.pop(context);
-  }
-
-  Future<void> _editDetail(DrafNotif d) async {
-    final hasil = await Navigator.push<bool>(
-      context,
-      ruteHalus(TambahTransaksi(awal: d.keTransaksi())),
-    );
-    if (hasil == true) {
-      await Db.tandaiNotifDiproses(d.notif.id);
-      if (!mounted) return;
-      setState(() => _daftar.remove(d));
-      widget.selesai();
-      if (_daftar.isEmpty && mounted) Navigator.pop(context);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(context).height * 0.85),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 4, 20, 12),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Container(
-                    width: 56,
-                    height: 56,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: _hijau.withValues(alpha: 0.16),
-                      border: Border.all(
-                          color: _mint.withValues(alpha: 0.45)),
-                    ),
-                    child: const Icon(Icons.center_focus_strong,
-                        color: _mint, size: 28),
-                  ),
-                  const SizedBox(width: 14),
-                  const Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text('Terdeteksi transaksi',
-                            style: TextStyle(
-                                fontSize: 21,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -0.3)),
-                        SizedBox(height: 4),
-                        Text(
-                            'Kami menemukan transaksi terbaru dari '
-                            'notifikasi bank/dompet digital kamu. Periksa '
-                            'dulu — belum ada yang tersimpan.',
-                            style: TextStyle(color: Color(0xFF7FA08E))),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                itemCount: _daftar.length,
-                itemBuilder: (_, i) {
-                  final d = _daftar[i];
-                  final pilihan = d.jenis == 'pemasukan'
-                      ? sumberPemasukan
-                      : kategoriPengeluaran;
-                  if (!pilihan.contains(d.kategori)) {
-                    d.kategori = pilihan.last;
-                  }
-                  return Card(
-                    margin: const EdgeInsets.only(bottom: 12),
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Row(children: [
-                            LingkaranIkonKategori(
-                                kategori: d.kategori,
-                                jenis: d.jenis,
-                                ukuran: 48,
-                                aktif: true),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment:
-                                    CrossAxisAlignment.start,
-                                children: [
-                                  Text(d.merchant,
-                                      style: const TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 16)),
-                                  Text(
-                                      '${d.notif.app} • '
-                                      '${labelTanggal(d.notif.waktu)}',
-                                      style: const TextStyle(
-                                          color: Color(0xFF7FA08E),
-                                          fontSize: 12)),
-                                ],
-                              ),
-                            ),
-                            Text(
-                              '${d.jenis == 'pemasukan' ? '+' : '-'}'
-                              '${rp(d.jumlah)}',
-                              style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 16,
-                                  color: d.jenis == 'pemasukan'
-                                      ? _hijau
-                                      : _merah),
-                            ),
-                          ]),
-                          const SizedBox(height: 12),
-                          Row(children: [
-                            ChoiceChip(
-                              label: const Text('Pengeluaran'),
-                              selected: d.jenis == 'pengeluaran',
-                              onSelected: (_) => setState(
-                                  () => d.jenis = 'pengeluaran'),
-                            ),
-                            const SizedBox(width: 8),
-                            ChoiceChip(
-                              label: const Text('Pemasukan'),
-                              selected: d.jenis == 'pemasukan',
-                              onSelected: (_) => setState(
-                                  () => d.jenis = 'pemasukan'),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: DropdownButton<String>(
-                                value: d.kategori,
-                                isExpanded: true,
-                                items: pilihan
-                                    .map((k) => DropdownMenuItem(
-                                          value: k,
-                                          child: Row(
-                                            mainAxisSize:
-                                                MainAxisSize.min,
-                                            children: [
-                                              LingkaranIkonKategori(
-                                                  kategori: k,
-                                                  jenis: d.jenis,
-                                                  ukuran: 28),
-                                              const SizedBox(width: 8),
-                                              Flexible(child: Text(k)),
-                                            ],
-                                          ),
-                                        ))
-                                    .toList(),
-                                onChanged: (v) => setState(
-                                    () => d.kategori = v ?? d.kategori),
-                              ),
-                            ),
-                          ]),
-                          const SizedBox(height: 8),
-                          Row(
-                            children: [
-                              Expanded(
-                                flex: 3,
-                                child: FilledButton.icon(
-                                  onPressed: () => _simpan(d),
-                                  icon: const Icon(Icons.check),
-                                  label: const Text('Simpan'),
-                                ),
-                              ),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                flex: 2,
-                                child: OutlinedButton(
-                                  onPressed: () => _abaikan(d),
-                                  child: const Text('Abaikan'),
-                                ),
-                              ),
-                            ],
-                          ),
-                          Align(
-                            alignment: Alignment.centerRight,
-                            child: TextButton(
-                              onPressed: () => _editDetail(d),
-                              child: const Text('Ubah Detail'),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ],
         ),
       ),
     );

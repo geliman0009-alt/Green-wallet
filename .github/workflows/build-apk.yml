@@ -107,222 +107,6 @@ jobs:
           PY
 
 
-      # Deteksi transaksi dari notifikasi bank/e-wallet:
-      # NotificationListenerService + MethodChannel ditulis ke
-      # proyek Android saat build (repo tidak perlu file Kotlin
-      # manual dari HP). Layanan hanya aktif sesudah pengguna
-      # menyalakan fitur di aplikasi DAN mengaktifkan akses
-      # notifikasi manual di Pengaturan HP. Antrean lokal saja.
-      - name: Pasang deteksi notifikasi transaksi (Kotlin + manifest)
-        run: |
-          python3 - <<'PY'
-          import pathlib, re
-          main = next(pathlib.Path("android/app/src/main/kotlin").rglob("MainActivity.kt"), None)
-          if main is None:
-              raise SystemExit("MainActivity.kt tidak ditemukan")
-          teks_main = main.read_text()
-          paket = re.search(r"(?m)^package\s+([\w.]+)", teks_main).group(1)
-          folder = main.parent
-
-          # Raw string (r) WAJIB: regex Kotlin di bawah harus
-          # tertulis \\b dan \\s di file .kt. Tanpa r, Python
-          # mengubahnya jadi \b/\s dan Kotlin menolak \s
-          # (Unsupported escape sequence).
-          layanan = r"""package PAKET
-
-          import android.app.Notification
-          import android.content.Context
-          import android.service.notification.NotificationListenerService
-          import android.service.notification.StatusBarNotification
-          import org.json.JSONArray
-          import org.json.JSONObject
-          import java.security.MessageDigest
-
-          /**
-           * Membaca notifikasi HANYA dari aplikasi keuangan terdaftar,
-           * hanya bila fitur dinyalakan pengguna di Green Wallet dan
-           * izin akses notifikasi diaktifkan manual di Pengaturan HP.
-           * Hasilnya antrean lokal (SharedPreferences) untuk
-           * dikonfirmasi pengguna; tidak ada yang dikirim ke cloud
-           * dan tidak ada transaksi yang disimpan otomatis.
-           */
-          class NotifikasiTransaksiService : NotificationListenerService() {
-              companion object {
-                  const val PREFS = "green_wallet_notif"
-                  val APLIKASI = mapOf(
-                      "com.bca" to "BCA mobile",
-                      "com.bca.mybca.omni.android" to "myBCA",
-                      "id.co.bri.brimo" to "BRImo",
-                      "id.bmri.livin" to "Livin' by Mandiri",
-                      "id.co.bni.wondr" to "wondr by BNI",
-                      "src.com.bni" to "BNI Mobile",
-                      "id.co.bsi.mobile" to "BSI Mobile",
-                      "com.btpn.dc" to "Jenius",
-                      "com.bcadigital.blu" to "blu by BCA Digital",
-                      "id.co.seabank.digitalbank" to "SeaBank",
-                      "com.jago.digitalBanking" to "Bank Jago",
-                      "com.alloapp.yump" to "Allo Bank",
-                      "id.dana" to "DANA",
-                      "ovo.id" to "OVO",
-                      "com.gojek.gopay" to "GoPay",
-                      "com.gojek.app" to "Gojek/GoPay",
-                      "com.shopeepay.id" to "ShopeePay",
-                      "com.shopee.id" to "Shopee/ShopeePay",
-                      "com.telkom.mwallet" to "LinkAja",
-                      "id.flip" to "Flip",
-                      "com.kredivo.android" to "Kredivo",
-                      "com.akulaku.android" to "Akulaku"
-                  )
-                  private val OTP_PROMO = Regex(
-                      "(?i)\\b(otp|kode verifikasi|kode rahasia|promo|diskon|voucher|hadiah|undian)\\b")
-                  private val TRANSAKSI = Regex(
-                      "(?i)(pembayaran|berhasil bayar|debet|debit|kredit|transfer|diterima|top ?up|qris|pembelian|tarik tunai|penarikan|refund|gaji|saldo (bertambah|berkurang))")
-                  private val NOMINAL = Regex("(?i)(rp|idr)\\s*[0-9]")
-              }
-
-              override fun onNotificationPosted(sbn: StatusBarNotification?) {
-                  if (sbn == null) return
-                  val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                  if (!prefs.getBoolean("aktif", false)) return
-                  val app = APLIKASI[sbn.packageName] ?: return
-                  if (sbn.isOngoing) return
-                  val n = sbn.notification ?: return
-                  if (n.flags and Notification.FLAG_GROUP_SUMMARY != 0) return
-                  val e = n.extras
-                  fun ambil(kunci: String): String =
-                      e.getCharSequence(kunci)?.toString()?.trim() ?: ""
-                  val judul = ambil(Notification.EXTRA_TITLE)
-                  var isi = ambil(Notification.EXTRA_BIG_TEXT)
-                  if (isi.isEmpty()) isi = ambil(Notification.EXTRA_TEXT)
-                  val sub = ambil(Notification.EXTRA_SUB_TEXT)
-                  if (sub.isNotEmpty() && !isi.contains(sub)) isi = "$isi $sub".trim()
-                  val teks = "$judul $isi"
-                  if (teks.isBlank()) return
-                  if (OTP_PROMO.containsMatchIn(teks)) return
-                  if (!TRANSAKSI.containsMatchIn(teks)) return
-                  if (!NOMINAL.containsMatchIn(teks)) return
-                  val mentah = "${sbn.packageName}|${sbn.key}|${sbn.postTime}|$judul|$isi"
-                  val id = MessageDigest.getInstance("SHA-256")
-                      .digest(mentah.toByteArray())
-                      .joinToString("") { "%02x".format(it) }
-                      .substring(0, 32)
-                  val antrean = try {
-                      JSONArray(prefs.getString("antrean", "[]"))
-                  } catch (_: Exception) { JSONArray() }
-                  val batas = System.currentTimeMillis() - 7L * 24 * 3600 * 1000
-                  val baru = JSONArray()
-                  for (i in 0 until antrean.length()) {
-                      val o = antrean.optJSONObject(i) ?: continue
-                      if (o.optString("id") == id) return // duplikat persis
-                      if (o.optLong("waktu") >= batas) baru.put(o)
-                  }
-                  baru.put(JSONObject()
-                      .put("id", id)
-                      .put("paket", sbn.packageName)
-                      .put("app", app)
-                      .put("judul", judul.take(200))
-                      .put("isi", isi.take(500))
-                      .put("waktu", sbn.postTime))
-                  while (baru.length() > 50) baru.remove(0)
-                  prefs.edit().putString("antrean", baru.toString()).apply()
-              }
-          }
-          """.replace("PAKET", paket)
-          (folder / "NotifikasiTransaksiService.kt").write_text(layanan)
-
-          if "green_wallet/notifikasi_transaksi" not in teks_main:
-              tambahan = """
-          import android.content.Context
-          import android.content.Intent
-          import android.provider.Settings
-          import io.flutter.embedding.engine.FlutterEngine
-          import io.flutter.plugin.common.MethodChannel
-          import org.json.JSONArray
-          """
-              teks_main = re.sub(r"(?m)^(package\s+[\w.]+\n)", r"\1" + tambahan, teks_main, count=1)
-              metode = """
-              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-                  super.configureFlutterEngine(flutterEngine)
-                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger,
-                      "green_wallet/notifikasi_transaksi")
-                      .setMethodCallHandler { call, result ->
-                          val prefs = getSharedPreferences(
-                              NotifikasiTransaksiService.PREFS, Context.MODE_PRIVATE)
-                          when (call.method) {
-                              "status" -> {
-                                  val aktif = Settings.Secure.getString(
-                                      contentResolver, "enabled_notification_listeners")
-                                      ?.contains(packageName) == true
-                                  result.success(mapOf(
-                                      "izin" to aktif,
-                                      "aktif" to prefs.getBoolean("aktif", false)))
-                              }
-                              "aturAktif" -> {
-                                  prefs.edit().putBoolean("aktif",
-                                      call.argument<Boolean>("aktif") == true).apply()
-                                  result.success(true)
-                              }
-                              "bukaPengaturan" -> {
-                                  try {
-                                      startActivity(Intent(
-                                          "android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
-                                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                  } catch (_: Exception) {
-                                      startActivity(Intent(Settings.ACTION_SETTINGS)
-                                          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                  }
-                                  result.success(true)
-                              }
-                              "ambilAntrean" ->
-                                  result.success(prefs.getString("antrean", "[]"))
-                              "hapus" -> {
-                                  val id = call.argument<String>("id")
-                                  val lama = try {
-                                      JSONArray(prefs.getString("antrean", "[]"))
-                                  } catch (_: Exception) { JSONArray() }
-                                  val baru = JSONArray()
-                                  for (i in 0 until lama.length()) {
-                                      val o = lama.optJSONObject(i) ?: continue
-                                      if (o.optString("id") != id) baru.put(o)
-                                  }
-                                  prefs.edit().putString("antrean", baru.toString()).apply()
-                                  result.success(true)
-                              }
-                              "kosongkan" -> {
-                                  prefs.edit().remove("antrean").apply()
-                                  result.success(true)
-                              }
-                              else -> result.notImplemented()
-                          }
-                      }
-              }
-          }
-          """
-              teks_main = re.sub(r"class MainActivity\s*:\s*FlutterActivity\(\)\s*\{?",
-                  "class MainActivity : FlutterActivity() {" + metode, teks_main, count=1)
-              main.write_text(teks_main)
-
-          m = pathlib.Path("android/app/src/main/AndroidManifest.xml")
-          t = m.read_text()
-          if "NotifikasiTransaksiService" not in t:
-              # Nama class PENUH (paket Kotlin), bukan relatif ".Nama":
-              # nama relatif diselesaikan terhadap applicationId, yang
-              # bisa beda dari paket Kotlin. Label ASCII saja.
-              service = (
-                  f'\n        <service android:name="{paket}.NotifikasiTransaksiService"'
-                  '\n            android:label="Green Wallet Deteksi Transaksi"'
-                  '\n            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"'
-                  '\n            android:directBootAware="false"'
-                  '\n            android:exported="true">'
-                  '\n            <intent-filter>'
-                  '\n                <action android:name="android.service.notification.NotificationListenerService" />'
-                  '\n            </intent-filter>'
-                  '\n        </service>\n    ')
-              t = t.replace("</application>", service + "</application>", 1)
-              m.write_text(t)
-          print("layanan deteksi notifikasi terpasang:", paket)
-          PY
-
       # Plugin google-services: wajib ada android/app/google-services.json
       # dari Firebase Console. Tanpa file itu build tetap jalan
       # (mode tamu), tapi login Google tidak akan berfungsi.
@@ -438,6 +222,10 @@ jobs:
                       keyPassword = keystoreProperties["keyPassword"] as String
                       storeFile = keystoreProperties["storeFile"]?.let { file(it) }
                       storePassword = keystoreProperties["storePassword"] as String
+                      enableV1Signing = true
+                      enableV2Signing = true
+                      enableV3Signing = true
+                      enableV4Signing = false
                   }
               }
           '''
@@ -563,15 +351,17 @@ jobs:
           "$BT/aapt2" dump badging "$APK" | grep -E "^package:|^sdkVersion:|^targetSdkVersion:|^native-code:|^uses-permission:|^launchable-activity:" || true
           echo "== service/provider/authority di manifest =="
           "$BT/aapt2" dump xmltree "$APK" --file AndroidManifest.xml > /tmp/manifest.txt
-          grep -E "NotifikasiTransaksiService|BIND_NOTIFICATION_LISTENER|android:authorities|android:exported|uses-sdk|minSdkVersion|targetSdkVersion" /tmp/manifest.txt || true
+          grep -E "android:authorities|android:exported|uses-sdk|minSdkVersion|targetSdkVersion" /tmp/manifest.txt || true
           echo "== semua provider authority (harus diawali package sendiri) =="
           grep -E 'android:authorities' /tmp/manifest.txt || true
           if grep -E 'android:authorities' /tmp/manifest.txt | grep -qv "com.greenwallet.green_wallet"; then
             echo "::warning::Ada provider authority di luar package sendiri; cek bentrok INSTALL_FAILED_CONFLICTING_PROVIDER di atas."
           fi
-          grep -q "NotifikasiTransaksiService" /tmp/manifest.txt || { echo "::error::Service deteksi notifikasi tidak ada di manifest APK"; exit 1; }
+          if grep -qE "NotifikasiTransaksiService|BIND_NOTIFICATION_LISTENER" /tmp/manifest.txt; then echo "::error::Service deteksi notifikasi masih ada di manifest APK"; exit 1; fi
           echo "== signing =="
-          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | tee /tmp/signing.txt
+          grep -q "Verified using v2 scheme.*: true" /tmp/signing.txt || { echo "::error::Signing v2 tidak aktif"; exit 1; }
+          grep -q "Verified using v3 scheme.*: true" /tmp/signing.txt || { echo "::error::Signing v3 tidak aktif"; exit 1; }
           SHA1=$("$BT/apksigner" verify --print-certs "$APK" | grep -i "SHA-1 digest" | grep -oE "[0-9a-f]{40}" | head -1)
           echo "SHA-1 signer: $SHA1"
           if [ "$SHA1" != "c82ae7ba072fa8700648e5df1ff6e2a801860698" ]; then
