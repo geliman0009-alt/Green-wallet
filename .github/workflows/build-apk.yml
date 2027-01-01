@@ -305,10 +305,14 @@ jobs:
           m = pathlib.Path("android/app/src/main/AndroidManifest.xml")
           t = m.read_text()
           if "NotifikasiTransaksiService" not in t:
-              service = (
-                  '\n        <service android:name=".NotifikasiTransaksiService"'
-                  '\n            android:label="Green Wallet — Deteksi Transaksi"'
+              # Nama class PENUH (paket Kotlin), bukan relatif ".Nama":
+            # nama relatif diselesaikan terhadap applicationId, yang
+            # bisa beda dari paket Kotlin. Label ASCII saja.
+            service = (
+                  f'\n        <service android:name="{paket}.NotifikasiTransaksiService"'
+                  '\n            android:label="Green Wallet Deteksi Transaksi"'
                   '\n            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"'
+                  '\n            android:directBootAware="false"'
                   '\n            android:exported="true">'
                   '\n            <intent-filter>'
                   '\n                <action android:name="android.service.notification.NotificationListenerService" />'
@@ -521,13 +525,35 @@ jobs:
       # rahasia). Bandingkan antar-run: sertifikat harus SAMA,
       # versionCode harus NAIK. Beda sertifikat = APK tidak bisa
       # menimpa yang lama.
-      - name: Verifikasi APK (versi + sertifikat signing)
+      - name: Verifikasi APK lengkap (manifest, ABI, provider, signing)
         run: |
           APK=build/app/outputs/flutter-apk/app-release.apk
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           echo "build-tools: $BT"
-          "$BT/aapt2" dump badging "$APK" | grep -E "^package:|^sdkVersion:|^targetSdkVersion:" || true
-          "$BT/apksigner" verify --print-certs "$APK" | grep -iE "SHA-256|Signer" || true
+          ls -lh "$APK"; sha256sum "$APK"
+          echo "== badging =="
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package:|^sdkVersion:|^targetSdkVersion:|^native-code:|^uses-permission:|^launchable-activity:" || true
+          echo "== service/provider/authority di manifest =="
+          "$BT/aapt2" dump xmltree "$APK" --file AndroidManifest.xml > /tmp/manifest.txt
+          grep -E "NotifikasiTransaksiService|BIND_NOTIFICATION_LISTENER|android:authorities|android:exported|uses-sdk|minSdkVersion|targetSdkVersion" /tmp/manifest.txt || true
+          echo "== semua provider authority (harus diawali package sendiri) =="
+          grep -E 'android:authorities' /tmp/manifest.txt || true
+          if grep -E 'android:authorities' /tmp/manifest.txt | grep -qv "com.greenwallet.green_wallet"; then
+            echo "::warning::Ada provider authority di luar package sendiri; cek bentrok INSTALL_FAILED_CONFLICTING_PROVIDER di atas."
+          fi
+          grep -q "NotifikasiTransaksiService" /tmp/manifest.txt || { echo "::error::Service deteksi notifikasi tidak ada di manifest APK"; exit 1; }
+          echo "== signing =="
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          SHA1=$("$BT/apksigner" verify --print-certs "$APK" | grep -i "SHA-1 digest" | grep -oE "[0-9a-f]{40}" | head -1)
+          echo "SHA-1 signer: $SHA1"
+          if [ "$SHA1" != "c82ae7ba072fa8700648e5df1ff6e2a801860698" ]; then
+            echo "::error::Signer berubah dari APK terinstal; instal menimpa pasti ditolak. Build dihentikan."
+            exit 1
+          fi
+          echo "== zipalign 16KB =="
+          "$BT/zipalign" -c -P 16 -v 4 "$APK" | tail -3 || echo "::warning::zipalign 16KB tidak lolos; bisa gagal instal di HP Android 15+ 16KB."
+          echo "== ABI native =="
+          unzip -l "$APK" | grep -oE "lib/[^/]+" | sort -u || true
 
       - name: Simpan APK buat diunduh
         uses: actions/upload-artifact@v4
