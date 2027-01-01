@@ -36,7 +36,7 @@ jobs:
       # pubspec di repo tidak perlu diubah manual dari HP.
       - name: Tambah paket Firebase (login Google + Firestore)
         run: |
-          flutter pub add 'firebase_core:^5.3.0' 'firebase_auth:^7.2.0' 'google_sign_in:^7.2.0' 'cloud_firestore:^7.3.0' 'google_mlkit_barcode_scanning:^1.0.3' 'flutter_local_notifications:18.0.1' 'timezone:^0.9.4'
+          flutter pub add 'firebase_core:^5.3.0' 'firebase_auth:^7.2.0' 'google_sign_in:^7.2.0' 'cloud_firestore:^7.3.0' 'google_mlkit_barcode_scanning:^1.0.3' 'flutter_local_notifications:18.0.1' 'timezone:^0.9.4' 'local_auth:2.3.0' 'crypto:^3.0.6'
           flutter pub add --dev 'flutter_launcher_icons:^0.14.4'
 
       # Ikon dompet hijau: upload gambarnya sebagai icon.png di root repo.
@@ -306,9 +306,9 @@ jobs:
           t = m.read_text()
           if "NotifikasiTransaksiService" not in t:
               # Nama class PENUH (paket Kotlin), bukan relatif ".Nama":
-            # nama relatif diselesaikan terhadap applicationId, yang
-            # bisa beda dari paket Kotlin. Label ASCII saja.
-            service = (
+              # nama relatif diselesaikan terhadap applicationId, yang
+              # bisa beda dari paket Kotlin. Label ASCII saja.
+              service = (
                   f'\n        <service android:name="{paket}.NotifikasiTransaksiService"'
                   '\n            android:label="Green Wallet Deteksi Transaksi"'
                   '\n            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"'
@@ -326,6 +326,34 @@ jobs:
       # Plugin google-services: wajib ada android/app/google-services.json
       # dari Firebase Console. Tanpa file itu build tetap jalan
       # (mode tamu), tapi login Google tidak akan berfungsi.
+      # Kunci PIN/biometrik: local_auth wajib MainActivity turunan
+      # FlutterFragmentActivity + izin USE_BIOMETRIC. Patch ini
+      # jalan SESUDAH step deteksi notifikasi (step itu mencari
+      # FlutterActivity), dan idempoten.
+      - name: Pasang biometrik (fragment activity + izin)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          main = next(pathlib.Path("android/app/src/main/kotlin").rglob("MainActivity.kt"), None)
+          if main is None:
+              raise SystemExit("MainActivity.kt tidak ditemukan")
+          t = main.read_text()
+          if "FlutterFragmentActivity" not in t:
+              t = re.sub(r"(?m)^(package\s+[\w.]+\n)",
+                  r"\1import io.flutter.embedding.android.FlutterFragmentActivity\n",
+                  t, count=1)
+              t = t.replace("class MainActivity : FlutterActivity()",
+                  "class MainActivity : FlutterFragmentActivity()", 1)
+              main.write_text(t)
+          m = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          mt = m.read_text()
+          if "USE_BIOMETRIC" not in mt:
+              mt = mt.replace("<application",
+                  '<uses-permission android:name="android.permission.USE_BIOMETRIC"/>\n    <application', 1)
+              m.write_text(mt)
+          print("biometrik terpasang:", "FlutterFragmentActivity" in main.read_text())
+          PY
+
       - name: Pasang plugin google-services
         run: |
           if [ -f android/app/google-services.json ]; then

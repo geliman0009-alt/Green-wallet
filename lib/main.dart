@@ -4,7 +4,7 @@
 //        google_mlkit_text_recognition,
 //        firebase_core, firebase_auth, google_sign_in,
 //        cloud_firestore, google_mlkit_barcode_scanning,
-//        flutter_local_notifications, timezone
+//        flutter_local_notifications, timezone, local_auth, crypto
 // Login Google (Gmail) + sinkron cloud per akun (Firestore
 // users/{uid}/...). Data lokal SQLite tetap cache offline.
 import 'dart:async';
@@ -17,6 +17,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/services.dart';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:crypto/crypto.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
@@ -308,6 +310,7 @@ class Transaksi {
     required this.kategori,
     required this.catatan,
     required this.tanggal,
+    this.rekening = 'Utama',
     this.cloudId,
     this.diubahPada = 0,
     this.terhapus = false,
@@ -319,6 +322,7 @@ class Transaksi {
   String kategori;
   String catatan;
   DateTime tanggal;
+  String rekening; // nama rekening (multi rekening)
   String? cloudId; // id dokumen Firestore, null = belum naik cloud
   int diubahPada; // epoch ms, buat menang-kalah saat sinkron
   bool terhapus; // soft-delete supaya hapus ikut tersinkron
@@ -332,6 +336,7 @@ class Transaksi {
         'kategori': kategori,
         'catatan': catatan,
         'tanggal': tanggal.toIso8601String().substring(0, 10),
+        'rekening': rekening,
         'cloud_id': cloudId,
         'diubah_pada': diubahPada,
         'terhapus': terhapus ? 1 : 0,
@@ -346,6 +351,7 @@ class Transaksi {
         'kategori': kategori,
         'catatan': catatan,
         'tanggal': tanggal.toIso8601String().substring(0, 10),
+        'rekening': rekening,
         'diubah_pada': diubahPada,
         'terhapus': terhapus,
       };
@@ -357,6 +363,9 @@ class Transaksi {
         kategori: m['kategori'] as String,
         catatan: (m['catatan'] as String?) ?? '',
         tanggal: DateTime.parse(m['tanggal'] as String),
+        rekening: (m['rekening'] as String?)?.trim().isNotEmpty == true
+            ? m['rekening'] as String
+            : 'Utama',
         cloudId: m['cloud_id'] as String?,
         diubahPada: (m['diubah_pada'] as int?) ?? 0,
         terhapus: ((m['terhapus'] as int?) ?? 0) == 1,
@@ -391,6 +400,11 @@ class Transaksi {
       catatan: '${m['catatan'] ?? ''}'.substring(
           0, math.min(500, '${m['catatan'] ?? ''}'.length)),
       tanggal: tanggal,
+      rekening: m['rekening'] is String &&
+              (m['rekening'] as String).trim().isNotEmpty
+          ? (m['rekening'] as String).trim().substring(
+              0, math.min(40, (m['rekening'] as String).trim().length))
+          : 'Utama',
       cloudId: id,
       diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
       terhapus: m['terhapus'] == true,
@@ -872,7 +886,7 @@ class Db {
     final dir = await getApplicationDocumentsDirectory();
     _db = await openDatabase(
       '${dir.path}/green_wallet.db',
-      version: 6,
+      version: 7,
       onCreate: (db, v) async {
         await db.execute('''
         CREATE TABLE transaksi(
@@ -882,6 +896,7 @@ class Db {
           kategori TEXT NOT NULL,
           catatan TEXT NOT NULL DEFAULT '',
           tanggal TEXT NOT NULL,
+          rekening TEXT NOT NULL DEFAULT 'Utama',
           cloud_id TEXT,
           diubah_pada INTEGER NOT NULL DEFAULT 0,
           terhapus INTEGER NOT NULL DEFAULT 0
@@ -920,6 +935,16 @@ class Db {
                   'pengaturan', {'nilai': '${lamaAnggaran * 100}'},
                   where: 'kunci = ?', whereArgs: ['anggaran']);
             }
+          }
+        }
+        if (lama < 7) {
+          // Multi rekening: transaksi lama masuk rekening Utama.
+          try {
+            await db.execute(
+                "ALTER TABLE transaksi ADD COLUMN rekening "
+                "TEXT NOT NULL DEFAULT 'Utama'");
+          } catch (_) {
+            // Kolom sudah ada (instalasi sebagian), abaikan.
           }
         }
         if (lama < 3) {
@@ -1065,7 +1090,7 @@ class Db {
     await BacaNotif.kosongkan();
     pocketCache = [];
     await d.delete('pengaturan',
-        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         whereArgs: [
           'anggaran',
           'notifikasi',
@@ -1078,7 +1103,14 @@ class Db {
           'foto_profil_base64',
           'foto_profil_cap',
           'foto_profil_terhapus',
-          'baca_notif'
+          'baca_notif',
+          'fitur_target_json',
+          'fitur_rekening_json',
+          'fitur_hutang_json',
+          'pin_aktif',
+          'pin_hash',
+          'pin_garam',
+          'biometrik_aktif'
         ]);
     // Akun berikutnya/tamu mulai dari bawaan: nominal tersembunyi.
     nominalTersembunyi.value = true;
@@ -1160,7 +1192,10 @@ class Db {
             'notif_jam',
             'notif_anggaran',
             'nominal_tersembunyi',
-            'mode_gelap'
+            'mode_gelap',
+            'fitur_target_json',
+            'fitur_rekening_json',
+            'fitur_hutang_json'
           }.contains(kunci)) {
       await d.insert(
           'pengaturan',
@@ -1184,7 +1219,7 @@ class Cloud {
   static bool siap = true; // false bila Firebase belum terpasang
   static bool _jalan = false;
   static bool _ulang = false;
-  static String status = 'Belum login';
+  static String status = 'Belum masuk';
   static Future<void>? _googleSiap;
 
   static User? get pengguna =>
@@ -1221,7 +1256,7 @@ class Cloud {
     final idToken = akun.authentication.idToken;
     if (idToken == null) {
       throw StateError(
-          'Login Google tidak memberi ID token. Cek SHA-1 dan '
+          'Masuk Google tidak memberi token identitas. Cek SHA-1 dan '
           'google-services.json terbaru di Firebase.');
     }
     final kredensial = GoogleAuthProvider.credential(idToken: idToken);
@@ -1241,7 +1276,7 @@ class Cloud {
     // Data akun tidak boleh terlihat mode tamu/pengguna berikutnya
     // di HP yang sama. Salinan cloud tetap utuh.
     await Db.kosongkan();
-    status = 'Belum login';
+    status = 'Belum masuk';
   }
 
   /// Data lokal lama (sebelum ada login) diklaim akun pertama
@@ -1385,6 +1420,11 @@ class Cloud {
           (setSnap.data()?['diubah_pada'] as num?)?.toInt() ?? 0;
       if (setSnap.exists && capJauh > capLokal) {
         final m = setSnap.data()!;
+        for (final k in FiturData.semuaKunci) {
+          if (m[k] is String) {
+            await FiturData.gabungDariCloud(k, m[k] as String);
+          }
+        }
         for (final k in [
           'anggaran',
           'notifikasi',
@@ -1422,6 +1462,12 @@ class Cloud {
               await Db.ambilPengaturan('nominal_tersembunyi') ?? '1',
           'mode_gelap':
               await Db.ambilPengaturan('mode_gelap') ?? '0',
+          'fitur_target_json':
+              await Db.ambilPengaturan('fitur_target_json') ?? '[]',
+          'fitur_rekening_json':
+              await Db.ambilPengaturan('fitur_rekening_json') ?? '[]',
+          'fitur_hutang_json':
+              await Db.ambilPengaturan('fitur_hutang_json') ?? '[]',
           'diubah_pada': capLokal,
         });
       }
@@ -1965,23 +2011,27 @@ const _gradienHijau = LinearGradient(
   colors: [Color(0xFF5CF08A), Color(0xFF22C55E), Color(0xFF0E7A3E)],
 );
 
+/// Ikon kategori gaya referensi: glyph solid warna-warni yang
+/// langsung terbaca di dalam lingkaran pastel (lihat
+/// [LingkaranIkonPastel]). Nama kategori tidak berubah agar data
+/// lama tetap cocok.
 const _ikonKategori = <String, IconData>{
-  'Makanan & Minuman': Icons.restaurant,
-  'Makan & Minum': Icons.restaurant,
-  'Transportasi': Icons.directions_car,
+  'Makanan & Minuman': Icons.restaurant_menu,
+  'Makan & Minum': Icons.restaurant_menu,
+  'Transportasi': Icons.directions_bus_filled,
   'beli bensin': Icons.local_gas_station,
   'bayar parkir': Icons.local_parking,
   'Belanja': Icons.shopping_bag,
-  'Tagihan': Icons.bolt,
-  'Kesehatan': Icons.medical_services,
-  'Hiburan': Icons.sports_esports,
-  'Pendidikan': Icons.school,
-  'Gaji': Icons.work,
-  'Bonus': Icons.star,
+  'Tagihan': Icons.receipt_long,
+  'Kesehatan': Icons.health_and_safety,
+  'Hiburan': Icons.movie_filter,
+  'Pendidikan': Icons.menu_book,
+  'Gaji': Icons.payments,
+  'Bonus': Icons.card_giftcard,
   'Jualan': Icons.storefront,
   'Transfer Masuk': Icons.swap_horiz,
   'Transfer': Icons.swap_horiz,
-  'Lainnya': Icons.more_horiz,
+  'Lainnya': Icons.help_center,
 };
 
 /// Pasangan warna kategori: ikon pekat di atas latar pastel.
@@ -2014,7 +2064,28 @@ const _pasanganKategori = <String, PasanganWarna>{
   'Lainnya': PasanganWarna(Color(0xFF7FA08E), Color(0xFFE6ECE8)),
 };
 
+/// Pilihan ikon pocket ala referensi kategori: sembako, makan di
+/// luar, minuman, transport, pribadi, hewan, gym, belanja,
+/// pendidikan, mobil, rumah, hadiah, kerja, hobi, kecantikan,
+/// perjalanan, lalu ikon khusus yang sudah ada sebelumnya.
+/// Kunci lama TIDAK dihapus supaya pocket tersimpan tetap tampil.
 const pilihanIkonPocket = <String, IconData>{
+  'sembako': Icons.bakery_dining,
+  'makanan': Icons.restaurant,
+  'minuman': Icons.local_bar,
+  'transportasi': Icons.directions_bus_filled,
+  'pribadi': Icons.person,
+  'hewan': Icons.pets,
+  'olahraga': Icons.fitness_center,
+  'belanja': Icons.shopping_bag,
+  'pendidikan': Icons.menu_book,
+  'mobil': Icons.directions_car_filled,
+  'rumah': Icons.home,
+  'hadiah': Icons.card_giftcard,
+  'kerja': Icons.work,
+  'hobi': Icons.sports_soccer,
+  'kecantikan': Icons.local_florist,
+  'perjalanan': Icons.flight,
   'skincare': Icons.face_retouching_natural,
   'makeup': Icons.brush,
   'parfum': Icons.spa,
@@ -2026,26 +2097,110 @@ const pilihanIkonPocket = <String, IconData>{
   'elektronik': Icons.smartphone,
   'game': Icons.sports_esports,
   'buku': Icons.menu_book,
-  'belanja': Icons.shopping_cart,
-  'makanan': Icons.restaurant,
   'kopi': Icons.coffee,
-  'transportasi': Icons.directions_car,
   'bensin': Icons.local_gas_station,
-  'rumah': Icons.home,
   'tagihan': Icons.receipt_long,
-  'kesehatan': Icons.medical_services,
-  'olahraga': Icons.fitness_center,
-  'hiburan': Icons.movie,
-  'pendidikan': Icons.school,
-  'kerja': Icons.work,
-  'hadiah': Icons.card_giftcard,
-  'hewan': Icons.pets,
+  'kesehatan': Icons.health_and_safety,
+  'hiburan': Icons.movie_filter,
   'anak': Icons.child_care,
   'tabungan': Icons.savings,
   'gaji': Icons.payments,
   'jualan': Icons.storefront,
-  'lainnya': Icons.more_horiz,
+  'lainnya': Icons.help_center,
 };
+
+/// Warna bawaan tiap ikon pocket: tiap ikon punya lingkaran pastel
+/// dan glyph pekatnya sendiri seperti referensi, bukan satu warna
+/// untuk semua ikon. Pengguna tetap bisa mengganti warna manual.
+const pasanganIkonPocket = <String, PasanganWarna>{
+  'sembako': PasanganWarna(Color(0xFFB07D4F), Color(0xFFF3E7DA)),
+  'makanan': PasanganWarna(Color(0xFFF39A18), Color(0xFFFCE9C8)),
+  'minuman': PasanganWarna(Color(0xFFF2B705), Color(0xFFFFF3C4)),
+  'transportasi': PasanganWarna(Color(0xFF399BE5), Color(0xFFDDEFFA)),
+  'pribadi': PasanganWarna(Color(0xFFE05252), Color(0xFFFBE3E3)),
+  'hewan': PasanganWarna(Color(0xFFE66F86), Color(0xFFF8E2E7)),
+  'olahraga': PasanganWarna(Color(0xFF14B8A6), Color(0xFFD7F5F0)),
+  'belanja': PasanganWarna(Color(0xFF64748B), Color(0xFFE8EDF2)),
+  'pendidikan': PasanganWarna(Color(0xFF65A30D), Color(0xFFECFCCB)),
+  'mobil': PasanganWarna(Color(0xFFE05252), Color(0xFFFBE3E3)),
+  'rumah': PasanganWarna(Color(0xFFC2703D), Color(0xFFFBEEDD)),
+  'hadiah': PasanganWarna(Color(0xFF25B985), Color(0xFFDDF4E9)),
+  'kerja': PasanganWarna(Color(0xFF475569), Color(0xFFE8EDF2)),
+  'hobi': PasanganWarna(Color(0xFF0EA5A4), Color(0xFFD7F5F0)),
+  'kecantikan': PasanganWarna(Color(0xFF9671D7), Color(0xFFECE5F7)),
+  'perjalanan': PasanganWarna(Color(0xFFE05252), Color(0xFFFBE3E3)),
+  'skincare': PasanganWarna(Color(0xFFE66F86), Color(0xFFF8E2E7)),
+  'makeup': PasanganWarna(Color(0xFFD946EF), Color(0xFFFAE8FF)),
+  'parfum': PasanganWarna(Color(0xFF9671D7), Color(0xFFECE5F7)),
+  'rambut': PasanganWarna(Color(0xFFB07D4F), Color(0xFFF3E7DA)),
+  'fashion': PasanganWarna(Color(0xFFEC4899), Color(0xFFFCE7F3)),
+  'sepatu': PasanganWarna(Color(0xFF399BE5), Color(0xFFDDEFFA)),
+  'tas': PasanganWarna(Color(0xFFC2703D), Color(0xFFFBEEDD)),
+  'aksesoris': PasanganWarna(Color(0xFFE9B91E), Color(0xFFFBF3D0)),
+  'elektronik': PasanganWarna(Color(0xFF5B8DEF), Color(0xFFE1EAFC)),
+  'game': PasanganWarna(Color(0xFF7C6BD9), Color(0xFFECE5F7)),
+  'buku': PasanganWarna(Color(0xFF65A30D), Color(0xFFECFCCB)),
+  'kopi': PasanganWarna(Color(0xFFB07D4F), Color(0xFFF3E7DA)),
+  'bensin': PasanganWarna(Color(0xFFF97316), Color(0xFFFFEDD5)),
+  'tagihan': PasanganWarna(Color(0xFFE9B91E), Color(0xFFFBF3D0)),
+  'kesehatan': PasanganWarna(Color(0xFF25B985), Color(0xFFDDF4E9)),
+  'hiburan': PasanganWarna(Color(0xFF9671D7), Color(0xFFECE5F7)),
+  'anak': PasanganWarna(Color(0xFFF59E0B), Color(0xFFFEF3C7)),
+  'tabungan': PasanganWarna(Color(0xFF16B65B), Color(0xFFDDF4E9)),
+  'gaji': PasanganWarna(Color(0xFF16B65B), Color(0xFFDDF4E9)),
+  'jualan': PasanganWarna(Color(0xFF0EA5A4), Color(0xFFD7F5F0)),
+  'lainnya': PasanganWarna(Color(0xFF64748B), Color(0xFFE8EDF2)),
+};
+
+/// Label tampil ikon pocket, semuanya bahasa Indonesia.
+/// Kunci internal (mis. 'skincare') tidak diubah supaya pocket
+/// yang sudah tersimpan tetap cocok; yang berubah hanya tulisan
+/// yang dilihat pengguna, bukan nama datanya.
+const labelIkonPocket = <String, String>{
+  'sembako': 'Sembako',
+  'makanan': 'Makanan',
+  'minuman': 'Minuman',
+  'transportasi': 'Transportasi',
+  'pribadi': 'Pribadi',
+  'hewan': 'Hewan',
+  'olahraga': 'Olahraga',
+  'belanja': 'Belanja',
+  'pendidikan': 'Pendidikan',
+  'mobil': 'Mobil',
+  'rumah': 'Rumah',
+  'hadiah': 'Hadiah',
+  'kerja': 'Kerja',
+  'hobi': 'Hobi',
+  'kecantikan': 'Kecantikan',
+  'perjalanan': 'Perjalanan',
+  'skincare': 'Perawatan Kulit',
+  'makeup': 'Riasan',
+  'parfum': 'Parfum',
+  'rambut': 'Rambut',
+  'fashion': 'Busana',
+  'sepatu': 'Sepatu',
+  'tas': 'Tas',
+  'aksesoris': 'Aksesori',
+  'elektronik': 'Elektronik',
+  'game': 'Permainan',
+  'buku': 'Buku',
+  'kopi': 'Kopi',
+  'bensin': 'Bensin',
+  'tagihan': 'Tagihan',
+  'kesehatan': 'Kesehatan',
+  'hiburan': 'Hiburan',
+  'anak': 'Anak',
+  'tabungan': 'Tabungan',
+  'gaji': 'Gaji',
+  'jualan': 'Jualan',
+  'lainnya': 'Lainnya',
+};
+
+String labelIkon(String kunci) => labelIkonPocket[kunci] ?? 'Lainnya';
+
+PasanganWarna pasanganBawaanIkonPocket(String ikon) =>
+    pasanganIkonPocket[ikon] ??
+    const PasanganWarna(Color(0xFF7FA08E), Color(0xFFE6ECE8));
 
 /// Saran ikon otomatis dari nama pocket; pengguna tetap bisa
 /// menggantinya manual sebelum menyimpan.
@@ -2055,7 +2210,10 @@ String saranIkonPocket(String nama) {
   if (ada(['skincare', 'skin care', 'wajah', 'serum', 'sunscreen',
       'moisturizer', 'facial', 'jerawat', 'glowing'])) return 'skincare';
   if (ada(['makeup', 'make up', 'lipstik', 'bedak', 'foundation',
-      'kosmetik', 'kecantikan'])) return 'makeup';
+      'kosmetik'])) return 'makeup';
+  if (ada(['kecantikan', 'beauty', 'salon kecantikan'])) {
+    return 'kecantikan';
+  }
   if (ada(['parfum', 'perfume', 'wangi', 'body mist'])) return 'parfum';
   if (ada(['rambut', 'salon', 'barber', 'hair'])) return 'rambut';
   if (ada(['sepatu', 'sneaker', 'sandal'])) return 'sepatu';
@@ -2070,11 +2228,27 @@ String saranIkonPocket(String nama) {
       'komputer', 'charger'])) return 'elektronik';
   if (ada(['game', 'gaming', 'top up', 'diamond'])) return 'game';
   if (ada(['buku', 'novel', 'komik'])) return 'buku';
+  if (ada(['sembako', 'groceries', 'grocery', 'dapur', 'beras'])) {
+    return 'sembako';
+  }
+  if (ada(['minuman', 'drink', 'jus', 'soda', 'boba', 'teh'])) {
+    return 'minuman';
+  }
   if (ada(['kopi', 'coffee', 'cafe', 'kafe'])) return 'kopi';
   if (ada(['makan', 'jajan', 'kuliner', 'resto', 'snack'])) return 'makanan';
   if (ada(['bensin', 'bbm', 'pertamax', 'pertalite'])) return 'bensin';
-  if (ada(['motor', 'mobil', 'transport', 'ojek', 'parkir', 'tol'])) {
+  if (ada(['mobil', 'car'])) return 'mobil';
+  if (ada(['motor', 'transport', 'ojek', 'parkir', 'tol', 'kereta',
+      'bus', 'ojol'])) {
     return 'transportasi';
+  }
+  if (ada(['pribadi', 'personal', 'diri'])) return 'pribadi';
+  if (ada(['hobi', 'bola', 'futsal', 'musik', 'seni', 'fotografi'])) {
+    return 'hobi';
+  }
+  if (ada(['perjalanan', 'liburan', 'travel', 'wisata', 'hotel',
+      'pesawat', 'tiket'])) {
+    return 'perjalanan';
   }
   if (ada(['rumah', 'kos', 'kontrakan', 'sewa'])) return 'rumah';
   if (ada(['listrik', 'air', 'internet', 'wifi', 'pulsa', 'tagihan',
@@ -2112,6 +2286,12 @@ const pilihanPasanganPocket = <PasanganWarna>[
   PasanganWarna(Color(0xFFB07D4F), Color(0xFFF3E7DA)),
   PasanganWarna(Color(0xFF64748B), Color(0xFFE8EDF2)),
   PasanganWarna(Color(0xFFE05252), Color(0xFFFBE3E3)),
+  PasanganWarna(Color(0xFFF2B705), Color(0xFFFFF3C4)),
+  PasanganWarna(Color(0xFF65A30D), Color(0xFFECFCCB)),
+  PasanganWarna(Color(0xFFEC4899), Color(0xFFFCE7F3)),
+  PasanganWarna(Color(0xFFD946EF), Color(0xFFFAE8FF)),
+  PasanganWarna(Color(0xFFC2703D), Color(0xFFFBEEDD)),
+  PasanganWarna(Color(0xFFF97316), Color(0xFFFFEDD5)),
 ];
 
 /// Pasangan untuk warna pocket tersimpan. Warna lama di luar palet
@@ -2139,6 +2319,81 @@ PasanganWarna pasanganKategori(String k, [String? jenis]) {
   if (p != null) return pasanganUntukWarna(Color(p.warna));
   return _pasanganKategori[k] ??
       const PasanganWarna(Color(0xFF7FA08E), Color(0xFFE6ECE8));
+}
+
+/// Lingkaran ikon pastel gaya referensi di atas tema dark green
+/// premium: tidak aktif = lingkaran pastel lembut + glyph pekat
+/// warna-warni; aktif/terpilih = lingkaran solid warna kategori +
+/// glyph putih + bayangan berwarna (seperti ikon minuman terpilih
+/// di referensi). Dipakai konsisten di grid kategori, daftar
+/// transaksi, detail kategori, diagram, dan konfirmasi notifikasi.
+class LingkaranIkonPastel extends StatelessWidget {
+  const LingkaranIkonPastel({
+    super.key,
+    required this.ikon,
+    required this.pasangan,
+    this.ukuran = 48,
+    this.aktif = false,
+  });
+  final IconData ikon;
+  final PasanganWarna pasangan;
+  final double ukuran;
+  final bool aktif;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 250),
+      curve: Curves.easeOutCubic,
+      width: ukuran,
+      height: ukuran,
+      decoration: BoxDecoration(
+        color: aktif ? pasangan.ikon : pasangan.latar,
+        shape: BoxShape.circle,
+        border: Border.all(
+          color: aktif
+              ? Colors.white.withValues(alpha: 0.85)
+              : pasangan.ikon.withValues(alpha: 0.16),
+          width: aktif ? 2.2 : 1,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: pasangan.ikon.withValues(alpha: aktif ? 0.42 : 0.16),
+            blurRadius: aktif ? 14 : 7,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Icon(
+        ikon,
+        color: aktif ? Colors.white : pasangan.ikon,
+        size: ukuran * 0.52,
+      ),
+    );
+  }
+}
+
+/// [LingkaranIkonPastel] untuk kategori/pocket berdasarkan nama.
+class LingkaranIkonKategori extends StatelessWidget {
+  const LingkaranIkonKategori({
+    super.key,
+    required this.kategori,
+    this.jenis,
+    this.ukuran = 48,
+    this.aktif = false,
+  });
+  final String kategori;
+  final String? jenis;
+  final double ukuran;
+  final bool aktif;
+
+  @override
+  Widget build(BuildContext context) => LingkaranIkonPastel(
+        ikon: ikonKategori(kategori, jenis),
+        pasangan: pasanganKategori(kategori, jenis),
+        ukuran: ukuran,
+        aktif: aktif,
+      );
 }
 
 String namaKategoriBaru(String? k) {
@@ -2265,14 +2520,21 @@ class GreenWalletApp extends StatefulWidget {
   State<GreenWalletApp> createState() => _GreenWalletAppState();
 }
 
-class _GreenWalletAppState extends State<GreenWalletApp> {
+class _GreenWalletAppState extends State<GreenWalletApp>
+    with WidgetsBindingObserver {
   bool _gelap = true; // bawaan dark green premium mockup
   bool _masuk = false;
   bool _tamu = false;
+  bool _terkunci = false;
+  DateTime? _keLatarPada;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    KunciAplikasi.pinAktif().then((aktif) {
+      if (mounted && aktif) setState(() => _terkunci = true);
+    });
     Db.ambilPengaturan('mode_gelap').then((v) {
       if (mounted && v == '0') setState(() => _gelap = false);
     });
@@ -2280,6 +2542,30 @@ class _GreenWalletAppState extends State<GreenWalletApp> {
     if (Cloud.pengguna != null) {
       _masuk = true;
       unawaited(Cloud.sinkronkan());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused) {
+      _keLatarPada = DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      final sejak = _keLatarPada;
+      _keLatarPada = null;
+      // Kunci lagi hanya bila aplikasi di latar >60 detik, supaya
+      // prompt biometrik/pindah aplikasi sebentar tidak mengunci.
+      if (sejak != null &&
+          DateTime.now().difference(sejak).inSeconds > 60) {
+        KunciAplikasi.pinAktif().then((aktif) {
+          if (mounted && aktif) setState(() => _terkunci = true);
+        });
+      }
     }
   }
 
@@ -2475,7 +2761,12 @@ class _GreenWalletAppState extends State<GreenWalletApp> {
       theme: _tema(Brightness.light),
       darkTheme: _tema(Brightness.dark),
       themeMode: _gelap ? ThemeMode.dark : ThemeMode.light,
-      home: AnimatedSwitcher(
+      home: _terkunci
+          ? LayarKunci(
+              key: const ValueKey('layar-kunci'),
+              terbuka: () => setState(() => _terkunci = false),
+            )
+          : AnimatedSwitcher(
         duration: const Duration(milliseconds: 500),
         switchInCurve: Curves.easeOutCubic,
         switchOutCurve: Curves.easeInCubic,
@@ -2544,7 +2835,7 @@ class _SplashState extends State<Splash>
       if (!mounted) return;
       setState(() {
         _proses = false;
-        _galat = 'Login gagal: $e';
+        _galat = 'Gagal masuk: $e';
       });
     }
   }
@@ -2913,11 +3204,11 @@ class _KerangkaState extends State<Kerangka> {
           title: const Text('Baca notifikasi transaksi?'),
           content: const Text(
               'Green Wallet akan membaca notifikasi HANYA dari '
-              'aplikasi bank/e-wallet (BCA, BRI, Mandiri, BNI, '
+              'aplikasi bank/dompet digital (BCA, BRI, Mandiri, BNI, '
               'DANA, OVO, GoPay, ShopeePay, dll) untuk mendeteksi '
               'nominal transaksi.\n\n'
               'Isi notifikasi hanya tersimpan lokal di HP ini, '
-              'tidak dikirim ke cloud, dan TIDAK disimpan otomatis '
+              'tidak dikirim ke internet, dan TIDAK disimpan otomatis '
               '— kamu tetap memeriksa dan menekan Simpan sendiri.\n\n'
               'Android akan membuka Pengaturan Akses Notifikasi; '
               'aktifkan Green Wallet di sana. Matikan kapan saja '
@@ -3492,7 +3783,7 @@ class Beranda extends StatelessWidget {
             child: OutlinedButton.icon(
               onPressed: scan,
               icon: const Icon(Icons.document_scanner),
-              label: const Text('Scan Struk — otomatis terhitung'),
+              label: const Text('Pindai Struk — otomatis terhitung'),
               style: OutlinedButton.styleFrom(
                 foregroundColor: _hijau,
                 side: const BorderSide(color: _hijau, width: 1.4),
@@ -3557,7 +3848,7 @@ class Beranda extends StatelessWidget {
               padding: EdgeInsets.symmetric(vertical: 28),
               child: Center(
                   child: Text(
-                      'Belum ada transaksi. Ketuk tombol + atau scan struk.')),
+                      'Belum ada transaksi. Ketuk tombol + atau pindai struk.')),
             )
           else
             for (var i = 0; i < terbaru.length; i++)
@@ -4038,25 +4329,17 @@ class ItemTransaksi extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = transaksi;
-    final warna = warnaKategori(t.kategori);
     return Card(
       margin: const EdgeInsets.only(bottom: 10),
       child: ListTile(
         onTap: onTap,
         contentPadding:
             const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-        leading: Container(
-          width: 48,
-          height: 48,
-          decoration: BoxDecoration(
-            color: latarKategori(t.kategori),
-            shape: BoxShape.circle,
-          ),
-          child: Icon(ikonKategori(t.kategori), color: warna),
-        ),
+        leading: LingkaranIkonKategori(
+            kategori: t.kategori, jenis: t.jenis, ukuran: 50),
         title: Text(t.catatan.isEmpty ? t.kategori : t.catatan,
             style: const TextStyle(fontWeight: FontWeight.w600)),
-        subtitle: Text('${t.kategori} • ${labelTanggal(t.tanggal)}',
+        subtitle: Text('${t.kategori} • ${t.rekening} • ${labelTanggal(t.tanggal)}',
             style: const TextStyle(fontSize: 12)),
         trailing: AngkaAnimasi(
           t.jumlah,
@@ -4160,16 +4443,10 @@ class DetailKategori extends StatelessWidget {
                   child: ListTile(
                     contentPadding: const EdgeInsets.symmetric(
                         horizontal: 14, vertical: 8),
-                    leading: Container(
-                      width: 52,
-                      height: 52,
-                      decoration: BoxDecoration(
-                        color: latarKategori(urut[i].key),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(ikonKategori(urut[i].key),
-                          color: warnaKategori(urut[i].key)),
-                    ),
+                    leading: LingkaranIkonKategori(
+                        kategori: urut[i].key,
+                        jenis: masuk ? 'pemasukan' : 'pengeluaran',
+                        ukuran: 54),
                     title: Text(urut[i].key,
                         style: const TextStyle(fontWeight: FontWeight.w600)),
                     subtitle: ValueListenableBuilder<bool>(
@@ -4476,10 +4753,10 @@ class _DiagramState extends State<Diagram> {
                                         const EdgeInsets.only(bottom: 10),
                                     child: Row(
                                       children: [
-                                        CircleAvatar(
-                                            radius: 6,
-                                            backgroundColor:
-                                                warnaKategori(e.key)),
+                                        LingkaranIkonKategori(
+                                            kategori: e.key,
+                                            jenis: 'pengeluaran',
+                                            ukuran: 28),
                                         const SizedBox(width: 8),
                                         Expanded(
                                             child: Text(e.key,
@@ -4960,7 +5237,7 @@ class Pengaturan extends StatelessWidget {
                     ListTile(
                       leading: const Icon(Icons.notifications_active,
                           color: _hijau),
-                      title: const Text('Tes Notifikasi'),
+                      title: const Text('Uji Notifikasi'),
                       subtitle: const Text(
                           'Kirim notifikasi contoh sekarang'),
                       onTap: () async {
@@ -4985,10 +5262,10 @@ class Pengaturan extends StatelessWidget {
                         color: Color(0xFF14B8A6)),
                     title: const Text('Deteksi dari Notifikasi'),
                     subtitle: Text(!bacaNotif
-                        ? 'Baca notif bank/e-wallet, konfirmasi '
+                        ? 'Baca notifikasi bank/dompet digital, konfirmasi '
                             'manual sebelum simpan'
                         : izinNotif
-                            ? 'Aktif — hanya app bank/e-wallet, '
+                            ? 'Aktif — hanya aplikasi bank/dompet digital, '
                                 'tersimpan lokal'
                             : 'Izin akses notifikasi belum aktif '
                                 'di Pengaturan HP'),
@@ -5020,12 +5297,55 @@ class Pengaturan extends StatelessWidget {
                     ),
                   const Divider(height: 1, indent: 56),
                   ListTile(
+                    leading: const Icon(Icons.savings, color: _hijau),
+                    title: const Text('Target Tabungan'),
+                    subtitle: const Text('Target, terkumpul, dan progres'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.push(
+                        context, ruteHalus(const HalamanTarget())),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.account_balance_wallet,
+                        color: Color(0xFF399BE5)),
+                    title: const Text('Rekening'),
+                    subtitle: const Text('Multi rekening dan saldonya'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () async {
+                      await Navigator.push(
+                          context,
+                          ruteHalus(HalamanRekening(
+                              data: data, muatUlang: muatUlang)));
+                      await muatUlang();
+                    },
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.handshake,
+                        color: Color(0xFFF39A18)),
+                    title: const Text('Hutang & Piutang'),
+                    subtitle: const Text('Catatan, jatuh tempo, dan lunas'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.push(
+                        context, ruteHalus(const HalamanHutang())),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
+                    leading: const Icon(Icons.lock, color: _hijau),
+                    title: const Text('Keamanan'),
+                    subtitle: const Text('Kunci PIN dan biometrik'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => Navigator.push(
+                        context, ruteHalus(const HalamanKeamanan())),
+                  ),
+                  const Divider(height: 1, indent: 56),
+                  ListTile(
                     leading: const Icon(Icons.description,
                         color: Color(0xFF399BE5)),
                     title: const Text('Ekspor Laporan'),
-                    subtitle: const Text('CSV tersalin & tersimpan'),
+                    subtitle: const Text('CSV, PDF, atau Excel'),
                     trailing: const Icon(Icons.chevron_right),
-                    onTap: () => _ekspor(context),
+                    onTap: () => _pilihEkspor(context),
                   ),
                   const Divider(height: 1, indent: 56),
                   ListTile(
@@ -5033,7 +5353,7 @@ class Pengaturan extends StatelessWidget {
                         color: Color(0xFF25B985)),
                     title: const Text('Sinkronkan Sekarang'),
                     subtitle: Text(Cloud.pengguna == null
-                        ? 'Login dulu supaya catatan tersimpan di akun'
+                        ? 'Masuk dulu supaya catatan tersimpan di akun'
                         : Cloud.status),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () async {
@@ -5049,8 +5369,8 @@ class Pengaturan extends StatelessWidget {
                   ListTile(
                     leading: const Icon(Icons.cloud_upload,
                         color: Color(0xFF25B985)),
-                    title: const Text('Backup Data'),
-                    subtitle: const Text('Salinan database lokal'),
+                    title: const Text('Cadangan Data'),
+                    subtitle: const Text('Salinan data lokal'),
                     trailing: const Icon(Icons.chevron_right),
                     onTap: () => _backup(context),
                   ),
@@ -5069,9 +5389,9 @@ class Pengaturan extends StatelessWidget {
                           size: 44),
                       children: const [
                         Text('Catatan keuangan harian lebih mudah & '
-                            'terorganisir. Login Google menyimpan catatan '
-                            'di akunmu (cloud) dan tetap bisa offline; '
-                            'scan struk dibaca otomatis di perangkat.'),
+                            'terorganisir. Masuk Google menyimpan catatan '
+                            'di akunmu dan tetap bisa tanpa internet; '
+                            'pindai struk dibaca otomatis di perangkat.'),
                       ],
                     ),
                   ),
@@ -5141,7 +5461,7 @@ class Pengaturan extends StatelessWidget {
           title: const Text('Hapus foto profil?'),
           content: Text(Cloud.pengguna == null
               ? 'Foto akan dihapus dari HP ini.'
-              : 'Foto akan dihapus dari HP dan akun cloud kamu.'),
+              : 'Foto akan dihapus dari HP dan akun kamu.'),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -5225,11 +5545,11 @@ class Pengaturan extends StatelessWidget {
   }
 
   Future<void> _ekspor(BuildContext context) async {
-    final baris = StringBuffer('Tanggal,Jenis,Kategori,Catatan,Jumlah\n');
+    final baris = StringBuffer('Tanggal,Jenis,Kategori,Rekening,Catatan,Jumlah\n');
     for (final t in data.reversed) {
       baris.writeln(
           '${t.tanggal.toIso8601String().substring(0, 10)},${t.jenis},'
-          '"${t.kategori}","${_amanCsv(t.catatan)}",'
+          '"${t.kategori}","${_amanCsv(t.rekening)}","${_amanCsv(t.catatan)}",'
           '${t.jumlah ~/ 100}.${(t.jumlah % 100).toString().padLeft(2, '0')}');
     }
     final dir = await getApplicationDocumentsDirectory();
@@ -5239,6 +5559,57 @@ class Pengaturan extends StatelessWidget {
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         content: Text('Laporan tersalin & tersimpan: ${berkas.path}')));
+  }
+
+  Future<void> _pilihEkspor(BuildContext context) async {
+    final format = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.table_chart, color: _hijau),
+            title: const Text('Ekspor CSV'),
+            subtitle: const Text('Tersalin dan tersimpan sebagai berkas'),
+            onTap: () => Navigator.pop(ctx, 'csv'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.picture_as_pdf, color: _merah),
+            title: const Text('Ekspor PDF'),
+            subtitle: const Text('Laporan siap cetak/bagikan'),
+            onTap: () => Navigator.pop(ctx, 'pdf'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.grid_on, color: _hijau),
+            title: const Text('Ekspor Excel'),
+            subtitle: const Text('Berkas .xlsx untuk Excel/Sheets'),
+            onTap: () => Navigator.pop(ctx, 'excel'),
+          ),
+          const SizedBox(height: 8),
+        ]),
+      ),
+    );
+    if (format == null || !context.mounted) return;
+    if (format == 'csv') {
+      await _ekspor(context);
+      return;
+    }
+    try {
+      final berkas = format == 'pdf'
+          ? await EksporBerkas.pdf(data)
+          : await EksporBerkas.excel(data);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+            content: Text(
+                'Laporan ${format == 'pdf' ? 'PDF' : 'Excel'} tersimpan: '
+                '${berkas.path}')));
+      }
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Ekspor gagal, coba lagi.')));
+      }
+    }
   }
 
   String _amanCsv(String s) {
@@ -5258,12 +5629,1721 @@ class Pengaturan extends StatelessWidget {
         .substring(0, 14);
     final tujuan = File('${dir.path}/backup-green-wallet-$cap.db');
     await sumber.copy(tujuan.path);
+    // Cadangan JSON yang mudah dibaca: transaksi + target +
+    // rekening + hutang-piutang. PIN tidak ikut dicadangkan.
+    final json = File('${dir.path}/cadangan-green-wallet-$cap.json');
+    await json.writeAsString(jsonEncode({
+      'dibuat': DateTime.now().toIso8601String(),
+      'transaksi': data
+          .map((t) => {
+                'jenis': t.jenis,
+                'jumlah_sen': t.jumlah,
+                'kategori': t.kategori,
+                'rekening': t.rekening,
+                'catatan': t.catatan,
+                'tanggal': t.tanggal.toIso8601String().substring(0, 10),
+              })
+          .toList(),
+      'target_tabungan': (await FiturData.target(mentah: true))
+          .map((e) => e.toJson())
+          .toList(),
+      'rekening': (await FiturData.rekening(mentah: true))
+          .map((e) => e.toJson())
+          .toList(),
+      'hutang_piutang': (await FiturData.hutang(mentah: true))
+          .map((e) => e.toJson())
+          .toList(),
+    }));
     if (!context.mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Backup tersimpan: ${tujuan.path}')));
+        SnackBar(content: Text('Cadangan tersimpan: ${tujuan.path} dan ${json.path}')));
   }
 }
 
+
+// ------------------------------------------------ fitur tambahan
+/// Target tabungan, multi rekening, dan hutang-piutang disimpan
+/// sebagai daftar JSON di tabel pengaturan (kunci fitur_*_json)
+/// dan ikut tersinkron per akun lewat dokumen pengaturan cloud.
+/// Tiap item punya id + diubah_pada + terhapus (tombstone), jadi
+/// gabungan dua perangkat memilih versi item yang lebih baru,
+/// bukan menimpa seluruh daftar. Batas jumlah item menjaga
+/// dokumen cloud tetap kecil.
+String _idFitur() =>
+    '${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}'
+    '${math.Random.secure().nextInt(1 << 30).toRadixString(36)}';
+
+int _senAman(Object? v) {
+  final n = v is num ? v.toInt() : int.tryParse('$v') ?? 0;
+  return n.clamp(0, _maksSen);
+}
+
+String _teksAman(Object? v, int maks) {
+  final t = '${v ?? ''}'.trim();
+  return t.length > maks ? t.substring(0, maks) : t;
+}
+
+class TargetTabungan {
+  TargetTabungan({
+    required this.id,
+    required this.nama,
+    required this.target,
+    this.terkumpul = 0,
+    this.tanggalTarget,
+    this.diubahPada = 0,
+    this.terhapus = false,
+  });
+  final String id;
+  String nama;
+  int target; // sen
+  int terkumpul; // sen
+  DateTime? tanggalTarget;
+  int diubahPada;
+  bool terhapus;
+  double get persen =>
+      target <= 0 ? 0 : (terkumpul / target).clamp(0.0, 1.0);
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'nama': nama,
+        'target': target,
+        'terkumpul': terkumpul,
+        'tanggal_target': tanggalTarget?.toIso8601String().substring(0, 10),
+        'diubah_pada': diubahPada,
+        'terhapus': terhapus,
+      };
+  static TargetTabungan? dariJson(Map<String, dynamic> m) {
+    final nama = _teksAman(m['nama'], 60);
+    if (nama.isEmpty || m['id'] is! String) return null;
+    return TargetTabungan(
+      id: m['id'] as String,
+      nama: nama,
+      target: _senAman(m['target']),
+      terkumpul: _senAman(m['terkumpul']),
+      tanggalTarget: DateTime.tryParse('${m['tanggal_target'] ?? ''}'),
+      diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
+      terhapus: m['terhapus'] == true,
+    );
+  }
+}
+
+class Rekening {
+  Rekening({
+    required this.id,
+    required this.nama,
+    required this.jenis,
+    this.saldoAwal = 0,
+    this.diubahPada = 0,
+    this.terhapus = false,
+  });
+  final String id;
+  String nama;
+  String jenis; // Tunai | Bank | Dompet Digital | Lainnya
+  int saldoAwal; // sen, boleh negatif tidak dipakai: minimal 0
+  int diubahPada;
+  bool terhapus;
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'nama': nama,
+        'jenis': jenis,
+        'saldo_awal': saldoAwal,
+        'diubah_pada': diubahPada,
+        'terhapus': terhapus,
+      };
+  static Rekening? dariJson(Map<String, dynamic> m) {
+    final nama = _teksAman(m['nama'], 40);
+    if (nama.isEmpty || m['id'] is! String) return null;
+    const jenisValid = {'Tunai', 'Bank', 'Dompet Digital', 'Lainnya'};
+    return Rekening(
+      id: m['id'] as String,
+      nama: nama,
+      jenis: jenisValid.contains(m['jenis']) ? m['jenis'] as String : 'Lainnya',
+      saldoAwal: _senAman(m['saldo_awal']),
+      diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
+      terhapus: m['terhapus'] == true,
+    );
+  }
+}
+
+class HutangPiutang {
+  HutangPiutang({
+    required this.id,
+    required this.jenis,
+    required this.nama,
+    required this.jumlah,
+    this.jatuhTempo,
+    this.lunas = false,
+    this.catatan = '',
+    this.diubahPada = 0,
+    this.terhapus = false,
+  });
+  final String id;
+  String jenis; // hutang (saya berhutang) | piutang (orang berhutang ke saya)
+  String nama;
+  int jumlah; // sen
+  DateTime? jatuhTempo;
+  bool lunas;
+  String catatan;
+  int diubahPada;
+  bool terhapus;
+  bool get lewatTempo =>
+      !lunas &&
+      jatuhTempo != null &&
+      jatuhTempo!.isBefore(DateTime(
+          DateTime.now().year, DateTime.now().month, DateTime.now().day));
+  Map<String, Object?> toJson() => {
+        'id': id,
+        'jenis': jenis,
+        'nama': nama,
+        'jumlah': jumlah,
+        'jatuh_tempo': jatuhTempo?.toIso8601String().substring(0, 10),
+        'lunas': lunas,
+        'catatan': catatan,
+        'diubah_pada': diubahPada,
+        'terhapus': terhapus,
+      };
+  static HutangPiutang? dariJson(Map<String, dynamic> m) {
+    final nama = _teksAman(m['nama'], 60);
+    if (nama.isEmpty || m['id'] is! String) return null;
+    return HutangPiutang(
+      id: m['id'] as String,
+      jenis: m['jenis'] == 'piutang' ? 'piutang' : 'hutang',
+      nama: nama,
+      jumlah: _senAman(m['jumlah']),
+      jatuhTempo: DateTime.tryParse('${m['jatuh_tempo'] ?? ''}'),
+      lunas: m['lunas'] == true,
+      catatan: _teksAman(m['catatan'], 200),
+      diubahPada: (m['diubah_pada'] as num?)?.toInt() ?? 0,
+      terhapus: m['terhapus'] == true,
+    );
+  }
+}
+
+class FiturData {
+  static const kunciTarget = 'fitur_target_json';
+  static const kunciRekening = 'fitur_rekening_json';
+  static const kunciHutang = 'fitur_hutang_json';
+  static const semuaKunci = [kunciTarget, kunciRekening, kunciHutang];
+
+  static List<Map<String, dynamic>> _daftarMentah(String? teks) {
+    if (teks == null || teks.isEmpty) return [];
+    try {
+      final hasil = jsonDecode(teks);
+      if (hasil is! List) return [];
+      return hasil
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .take(200)
+          .toList();
+    } catch (_) {
+      return []; // JSON rusak tidak mematikan aplikasi
+    }
+  }
+
+  static Future<List<TargetTabungan>> target({bool mentah = false}) async {
+    final daftar = _daftarMentah(await Db.ambilPengaturan(kunciTarget))
+        .map(TargetTabungan.dariJson)
+        .whereType<TargetTabungan>()
+        .toList();
+    return mentah ? daftar : daftar.where((e) => !e.terhapus).toList();
+  }
+
+  static Future<List<Rekening>> rekening({bool mentah = false}) async {
+    var daftar = _daftarMentah(await Db.ambilPengaturan(kunciRekening))
+        .map(Rekening.dariJson)
+        .whereType<Rekening>()
+        .toList();
+    if (!mentah) daftar = daftar.where((e) => !e.terhapus).toList();
+    if (daftar.isEmpty && !mentah) {
+      daftar = [Rekening(id: 'utama', nama: 'Utama', jenis: 'Tunai')];
+    }
+    return daftar;
+  }
+
+  static Future<List<HutangPiutang>> hutang({bool mentah = false}) async {
+    final daftar = _daftarMentah(await Db.ambilPengaturan(kunciHutang))
+        .map(HutangPiutang.dariJson)
+        .whereType<HutangPiutang>()
+        .toList();
+    return mentah ? daftar : daftar.where((e) => !e.terhapus).toList();
+  }
+
+  static Future<void> _simpanDaftar(
+      String kunci, List<Map<String, Object?>> daftar) async {
+    await Db.simpanPengaturan(kunci, jsonEncode(daftar));
+  }
+
+  static Future<void> simpanTarget(List<TargetTabungan> daftar) =>
+      _simpanDaftar(kunciTarget, daftar.map((e) => e.toJson()).toList());
+  static Future<void> simpanRekening(List<Rekening> daftar) =>
+      _simpanDaftar(kunciRekening, daftar.map((e) => e.toJson()).toList());
+  static Future<void> simpanHutang(List<HutangPiutang> daftar) =>
+      _simpanDaftar(kunciHutang, daftar.map((e) => e.toJson()).toList());
+
+  /// Gabung daftar lokal + cloud per item: diubah_pada lebih baru
+  /// menang, tombstone ikut supaya hapus tidak hidup lagi.
+  static Future<void> gabungDariCloud(String kunci, String teksCloud) async {
+    final lokal = _daftarMentah(await Db.ambilPengaturan(kunci));
+    final perId = <String, Map<String, dynamic>>{};
+    for (final m in [...lokal, ..._daftarMentah(teksCloud)]) {
+      final id = m['id'];
+      if (id is! String || id.isEmpty) continue;
+      final lama = perId[id];
+      final capBaru = (m['diubah_pada'] as num?)?.toInt() ?? 0;
+      final capLama = (lama?['diubah_pada'] as num?)?.toInt() ?? -1;
+      if (lama == null || capBaru >= capLama) perId[id] = m;
+    }
+    final gabungan = perId.values.take(200).toList();
+    await Db.simpanPengaturan(kunci, jsonEncode(gabungan), keCloud: false);
+  }
+
+  /// Saldo rekening = saldo awal + pemasukan - pengeluaran
+  /// transaksi yang memakai nama rekening itu.
+  static int saldoRekening(Rekening r, List<Transaksi> data) {
+    var saldo = r.saldoAwal;
+    for (final t in data) {
+      if (t.rekening != r.nama) continue;
+      saldo += t.masuk ? t.jumlah : -t.jumlah;
+    }
+    return saldo;
+  }
+}
+
+/// Kunci PIN + biometrik. PIN tidak pernah disimpan apa adanya:
+/// yang disimpan hanya garam acak + hash SHA-256 berulang, dan
+/// hanya di HP ini (tidak ikut cloud). Lupa PIN = tidak ada jalan
+/// pintas; pengguna diperingatkan saat menyalakan fitur.
+class KunciAplikasi {
+  static final _biometrik = LocalAuthentication();
+
+  static Future<bool> pinAktif() async =>
+      await Db.ambilPengaturan('pin_aktif') == '1' &&
+      (await Db.ambilPengaturan('pin_hash') ?? '').isNotEmpty;
+
+  static Future<bool> biometrikAktif() async =>
+      await Db.ambilPengaturan('biometrik_aktif') == '1';
+
+  static String _hash(String garam, String pin) {
+    var nilai = '$garam:$pin';
+    for (var i = 0; i < 10000; i++) {
+      nilai = sha256.convert(utf8.encode(nilai)).toString();
+    }
+    return nilai;
+  }
+
+  static Future<void> aturPin(String pin) async {
+    final acak = math.Random.secure();
+    final garam = List.generate(
+            16, (_) => acak.nextInt(256).toRadixString(16).padLeft(2, '0'))
+        .join();
+    await Db.simpanPengaturan('pin_garam', garam, keCloud: false);
+    await Db.simpanPengaturan('pin_hash', _hash(garam, pin),
+        keCloud: false);
+    await Db.simpanPengaturan('pin_aktif', '1', keCloud: false);
+  }
+
+  static Future<bool> cocok(String pin) async {
+    final garam = await Db.ambilPengaturan('pin_garam') ?? '';
+    final hash = await Db.ambilPengaturan('pin_hash') ?? '';
+    if (garam.isEmpty || hash.isEmpty) return false;
+    return _hash(garam, pin) == hash;
+  }
+
+  static Future<void> matikan() async {
+    await Db.simpanPengaturan('pin_aktif', '0', keCloud: false);
+    await Db.simpanPengaturan('pin_hash', '', keCloud: false);
+    await Db.simpanPengaturan('pin_garam', '', keCloud: false);
+    await Db.simpanPengaturan('biometrik_aktif', '0', keCloud: false);
+  }
+
+  static Future<bool> perangkatDukungBiometrik() async {
+    try {
+      return await _biometrik.isDeviceSupported() &&
+          await _biometrik.canCheckBiometrics;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> autentikasiBiometrik() async {
+    try {
+      return await _biometrik.authenticate(
+        localizedReason: 'Buka Green Wallet',
+        options: const AuthenticationOptions(
+          biometricOnly: true,
+          stickyAuth: true,
+        ),
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+/// Ekspor PDF dan Excel dibuat langsung di perangkat tanpa paket
+/// tambahan: PDF teks sederhana multi-halaman dan berkas .xlsx
+/// (zip berisi XML lembar kerja) yang bisa dibuka Excel/Sheets.
+class EksporBerkas {
+  static String _cap() => DateTime.now()
+      .toIso8601String()
+      .replaceAll(RegExp(r'[^0-9]'), '')
+      .substring(0, 14);
+
+  static Future<File> pdf(List<Transaksi> data) async {
+    final urut = [...data]..sort((a, b) => a.tanggal.compareTo(b.tanggal));
+    final masuk =
+        urut.where((t) => t.masuk).fold(0, (s, t) => s + t.jumlah);
+    final keluar =
+        urut.where((t) => !t.masuk).fold(0, (s, t) => s + t.jumlah);
+    final baris = <String>[
+      'LAPORAN GREEN WALLET',
+      'Dibuat ${labelTanggal(DateTime.now())}',
+      'Total pemasukan: ${rp(masuk)}',
+      'Total pengeluaran: ${rp(keluar)}',
+      'Saldo: ${rp(masuk - keluar)}',
+      '',
+      'Tanggal | Jenis | Kategori | Rekening | Catatan | Jumlah',
+    ];
+    for (final t in urut) {
+      baris.add('${labelTanggal(t.tanggal)} | '
+          '${t.masuk ? 'Pemasukan' : 'Pengeluaran'} | ${t.kategori} | '
+          '${t.rekening} | ${t.catatan} | '
+          '${t.masuk ? '+' : '-'}${rp(t.jumlah)}');
+    }
+    if (urut.isEmpty) baris.add('Belum ada transaksi.');
+    final dir = await getApplicationDocumentsDirectory();
+    final berkas = File('${dir.path}/laporan-green-wallet-${_cap()}.pdf');
+    await berkas.writeAsBytes(_buatPdf(baris));
+    return berkas;
+  }
+
+  static String _amanPdf(String s) => s
+      .replaceAll('\\', r'\\')
+      .replaceAll('(', r'\(')
+      .replaceAll(')', r'\)')
+      .replaceAll(RegExp(r'[^\x20-\x7E]'), '-');
+
+  static List<int> _buatPdf(List<String> baris) {
+    const perHalaman = 42;
+    final halaman = <List<String>>[];
+    for (var i = 0; i < baris.length; i += perHalaman) {
+      halaman.add(baris.sublist(
+          i, math.min(i + perHalaman, baris.length)));
+    }
+    if (halaman.isEmpty) halaman.add(const []);
+    // Objek: 1 katalog, 2 halaman, 3 font, lalu isi+halaman bergantian.
+    final objek = <String>[];
+    final anakHalaman = <int>[];
+    for (var i = 0; i < halaman.length; i++) {
+      anakHalaman.add(5 + i * 2);
+    }
+    objek.add('<< /Type /Catalog /Pages 2 0 R >>');
+    objek.add('<< /Type /Pages /Kids '
+        '[${anakHalaman.map((n) => '$n 0 R').join(' ')}] '
+        '/Count ${halaman.length} >>');
+    objek.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+    objek.add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>');
+    for (var i = 0; i < halaman.length; i++) {
+      final isi = StringBuffer();
+      var y = 800;
+      for (var j = 0; j < halaman[i].length; j++) {
+        final teks = halaman[i][j];
+        final judul = i == 0 && j == 0;
+        isi.writeln('BT /F${judul ? 2 : 1} ${judul ? 16 : 10} Tf '
+            '40 $y Td (${_amanPdf(teks)}) Tj ET');
+        y -= judul ? 26 : 16;
+      }
+      final aliran = isi.toString();
+      objek.add('<< /Length ${aliran.length} >>\nstream\n$aliran'
+          'endstream');
+      objek.add('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] '
+          '/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> '
+          '/Contents ${4 + i * 2} 0 R >>');
+    }
+    final keluar = StringBuffer('%PDF-1.4\n');
+    final posisi = <int>[];
+    for (var i = 0; i < objek.length; i++) {
+      posisi.add(keluar.length);
+      keluar.write('${i + 1} 0 obj\n${objek[i]}\nendobj\n');
+    }
+    final awalXref = keluar.length;
+    keluar.write('xref\n0 ${objek.length + 1}\n');
+    keluar.write('0000000000 65535 f \n');
+    for (final p in posisi) {
+      keluar.write('${p.toString().padLeft(10, '0')} 00000 n \n');
+    }
+    keluar.write('trailer\n<< /Size ${objek.length + 1} /Root 1 0 R >>\n'
+        'startxref\n$awalXref\n%%EOF');
+    return latin1.encode(keluar.toString());
+  }
+
+  static Future<File> excel(List<Transaksi> data) async {
+    final urut = [...data]..sort((a, b) => a.tanggal.compareTo(b.tanggal));
+    String selTeks(String kolom, int baris, String nilai) =>
+        '<c r="$kolom$baris" t="inlineStr"><is><t>'
+        '${_amanXml(nilai)}</t></is></c>';
+    final barisXml = StringBuffer();
+    const judul = ['Tanggal', 'Jenis', 'Kategori', 'Rekening', 'Catatan',
+      'Jumlah (Rp)'];
+    barisXml.write('<row r="1">');
+    for (var i = 0; i < judul.length; i++) {
+      barisXml.write(selTeks(String.fromCharCode(65 + i), 1, judul[i]));
+    }
+    barisXml.write('</row>');
+    for (var i = 0; i < urut.length; i++) {
+      final t = urut[i];
+      final r = i + 2;
+      final jumlah = (t.masuk ? t.jumlah : -t.jumlah) / 100;
+      barisXml.write('<row r="$r">'
+          '${selTeks('A', r, t.tanggal.toIso8601String().substring(0, 10))}'
+          '${selTeks('B', r, t.masuk ? 'Pemasukan' : 'Pengeluaran')}'
+          '${selTeks('C', r, t.kategori)}'
+          '${selTeks('D', r, t.rekening)}'
+          '${selTeks('E', r, t.catatan)}'
+          '<c r="F$r"><v>${jumlah.toStringAsFixed(2)}</v></c>'
+          '</row>');
+    }
+    final lembar = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/'
+        'spreadsheetml/2006/main"><sheetData>$barisXml</sheetData>'
+        '</worksheet>';
+    final berkasZip = _buatZip({
+      '[Content_Types].xml':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<Types xmlns="http://schemas.openxmlformats.org/package/'
+              '2006/content-types">'
+              '<Default Extension="rels" ContentType="application/vnd.'
+              'openxmlformats-package.relationships+xml"/>'
+              '<Default Extension="xml" ContentType="application/xml"/>'
+              '<Override PartName="/xl/workbook.xml" ContentType='
+              '"application/vnd.openxmlformats-officedocument.'
+              'spreadsheetml.sheet.main+xml"/>'
+              '<Override PartName="/xl/worksheets/sheet1.xml" ContentType='
+              '"application/vnd.openxmlformats-officedocument.'
+              'spreadsheetml.worksheet+xml"/></Types>',
+      '_rels/.rels':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<Relationships xmlns="http://schemas.openxmlformats.org/'
+              'package/2006/relationships"><Relationship Id="rId1" '
+              'Type="http://schemas.openxmlformats.org/officeDocument/'
+              '2006/relationships/officeDocument" '
+              'Target="xl/workbook.xml"/></Relationships>',
+      'xl/workbook.xml':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<workbook xmlns="http://schemas.openxmlformats.org/'
+              'spreadsheetml/2006/main" xmlns:r="http://schemas.'
+              'openxmlformats.org/officeDocument/2006/relationships">'
+              '<sheets><sheet name="Transaksi" sheetId="1" r:id="rId1"/>'
+              '</sheets></workbook>',
+      'xl/_rels/workbook.xml.rels':
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+              '<Relationships xmlns="http://schemas.openxmlformats.org/'
+              'package/2006/relationships"><Relationship Id="rId1" '
+              'Type="http://schemas.openxmlformats.org/officeDocument/'
+              '2006/relationships/worksheet" '
+              'Target="worksheets/sheet1.xml"/></Relationships>',
+      'xl/worksheets/sheet1.xml': lembar,
+    });
+    final dir = await getApplicationDocumentsDirectory();
+    final berkas = File('${dir.path}/laporan-green-wallet-${_cap()}.xlsx');
+    await berkas.writeAsBytes(berkasZip);
+    return berkas;
+  }
+
+  static String _amanXml(String s) => s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+
+  static int _crc32(List<int> data) {
+    var crc = 0xFFFFFFFF;
+    for (final b in data) {
+      crc ^= b;
+      for (var i = 0; i < 8; i++) {
+        crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xEDB88320 : crc >> 1;
+      }
+    }
+    return crc ^ 0xFFFFFFFF;
+  }
+
+  /// Zip tanpa kompresi (stored) — cukup untuk .xlsx dan mudah
+  /// diverifikasi; Excel/Sheets tetap membacanya normal.
+  static List<int> _buatZip(Map<String, String> isi) {
+    final keluar = BytesBuilder();
+    final tengah = BytesBuilder();
+    void tulis16(BytesBuilder b, int v) {
+      b.addByte(v & 0xFF);
+      b.addByte((v >> 8) & 0xFF);
+    }
+
+    void tulis32(BytesBuilder b, int v) {
+      for (var i = 0; i < 4; i++) {
+        b.addByte((v >> (8 * i)) & 0xFF);
+      }
+    }
+
+    for (final e in isi.entries) {
+      final nama = utf8.encode(e.key);
+      final data = utf8.encode(e.value);
+      final crc = _crc32(data);
+      final posisi = keluar.length;
+      tulis32(keluar, 0x04034b50);
+      tulis16(keluar, 20);
+      tulis16(keluar, 0x0800); // nama UTF-8
+      tulis16(keluar, 0); // stored
+      tulis16(keluar, 0);
+      tulis16(keluar, 0x21); // tanggal DOS 1980-01-01
+      tulis32(keluar, crc);
+      tulis32(keluar, data.length);
+      tulis32(keluar, data.length);
+      tulis16(keluar, nama.length);
+      tulis16(keluar, 0);
+      keluar.add(nama);
+      keluar.add(data);
+      tulis32(tengah, 0x02014b50);
+      tulis16(tengah, 20);
+      tulis16(tengah, 20);
+      tulis16(tengah, 0x0800);
+      tulis16(tengah, 0);
+      tulis16(tengah, 0);
+      tulis16(tengah, 0x21);
+      tulis32(tengah, crc);
+      tulis32(tengah, data.length);
+      tulis32(tengah, data.length);
+      tulis16(tengah, nama.length);
+      tulis16(tengah, 0);
+      tulis16(tengah, 0);
+      tulis16(tengah, 0);
+      tulis16(tengah, 0);
+      tulis32(tengah, 0);
+      tulis32(tengah, posisi);
+      tengah.add(nama);
+    }
+    final awalTengah = keluar.length;
+    final tengahBytes = tengah.toBytes();
+    keluar.add(tengahBytes);
+    tulis32(keluar, 0x06054b50);
+    tulis16(keluar, 0);
+    tulis16(keluar, 0);
+    tulis16(keluar, isi.length);
+    tulis16(keluar, isi.length);
+    tulis32(keluar, tengahBytes.length);
+    tulis32(keluar, awalTengah);
+    tulis16(keluar, 0);
+    return keluar.toBytes();
+  }
+}
+
+Future<int?> _dialogNominal(BuildContext context, String judul,
+    {int awal = 0, String label = 'Nominal'}) async {
+  final kontrol = TextEditingController(
+      text: awal > 0 ? formatNominalSen(awal) : '');
+  return showDialog<int>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(judul),
+      content: TextField(
+        controller: kontrol,
+        autofocus: true,
+        keyboardType:
+            const TextInputType.numberWithOptions(decimal: true),
+        inputFormatters: const [FormatNominalIndonesia()],
+        decoration: InputDecoration(
+            prefixText: 'Rp ',
+            labelText: label,
+            helperText: 'Titik ribuan & koma desimal otomatis'),
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Batal')),
+        FilledButton(
+          onPressed: () =>
+              Navigator.pop(ctx, parseNominalSen(kontrol.text) ?? 0),
+          child: const Text('Simpan'),
+        ),
+      ],
+    ),
+  );
+}
+
+Future<bool> _dialogYakin(BuildContext context, String judul, String isi,
+    String tombol) async {
+  final hasil = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(judul),
+      content: Text(isi),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal')),
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(tombol)),
+      ],
+    ),
+  );
+  return hasil == true;
+}
+
+class HalamanTarget extends StatefulWidget {
+  const HalamanTarget({super.key});
+  @override
+  State<HalamanTarget> createState() => _HalamanTargetState();
+}
+
+class _HalamanTargetState extends State<HalamanTarget> {
+  List<TargetTabungan> _daftar = [];
+  bool _memuat = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _muat();
+  }
+
+  Future<void> _muat() async {
+    final daftar = await FiturData.target(mentah: true);
+    if (!mounted) return;
+    setState(() {
+      _daftar = daftar;
+      _memuat = false;
+    });
+  }
+
+  Future<void> _simpan() async {
+    for (final e in _daftar) {
+      if (e.diubahPada == 0) {
+        e.diubahPada = DateTime.now().millisecondsSinceEpoch;
+      }
+    }
+    await FiturData.simpanTarget(_daftar);
+    await _muat();
+  }
+
+  Future<void> _tambahAtauUbah([TargetTabungan? lama]) async {
+    final nama = TextEditingController(text: lama?.nama ?? '');
+    final target = TextEditingController(
+        text: lama != null && lama.target > 0
+            ? formatNominalSen(lama.target)
+            : '');
+    var tanggal = lama?.tanggalTarget;
+    final hasil = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: Text(lama == null ? 'Tambah Target Tabungan' : 'Ubah Target'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: nama,
+              maxLength: 60,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                  labelText: 'Nama target',
+                  hintText: 'Contoh: Dana nikah'),
+            ),
+            TextField(
+              controller: target,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              inputFormatters: const [FormatNominalIndonesia()],
+              decoration: const InputDecoration(
+                  prefixText: 'Rp ', labelText: 'Jumlah target'),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () async {
+                final d = await showDatePicker(
+                  context: ctx,
+                  initialDate: tanggal ?? DateTime.now(),
+                  firstDate: DateTime(2020),
+                  lastDate: DateTime(2100),
+                );
+                if (d != null) setDlg(() => tanggal = d);
+              },
+              icon: const Icon(Icons.calendar_month),
+              label: Text(tanggal == null
+                  ? 'Tanggal target (boleh kosong)'
+                  : labelTanggal(tanggal!)),
+            ),
+          ]),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Batal')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Simpan')),
+          ],
+        ),
+      ),
+    );
+    if (hasil != true) return;
+    final bersih = nama.text.trim();
+    final nominal = parseNominalSen(target.text) ?? 0;
+    if (bersih.isEmpty || nominal <= 0) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Isi nama dan jumlah target dulu ya.')));
+      }
+      return;
+    }
+    if (lama == null) {
+      if (_daftar.where((e) => !e.terhapus).length >= 50) return;
+      _daftar.add(TargetTabungan(
+        id: _idFitur(),
+        nama: bersih,
+        target: nominal,
+        tanggalTarget: tanggal,
+        diubahPada: DateTime.now().millisecondsSinceEpoch,
+      ));
+    } else {
+      lama
+        ..nama = bersih
+        ..target = nominal
+        ..tanggalTarget = tanggal
+        ..diubahPada = DateTime.now().millisecondsSinceEpoch;
+    }
+    await _simpan();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tampil = _daftar.where((e) => !e.terhapus).toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Target Tabungan')),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => _tambahAtauUbah(),
+        child: const Icon(Icons.add),
+      ),
+      body: _memuat
+          ? const Center(child: CircularProgressIndicator(color: _hijau))
+          : tampil.isEmpty
+              ? const Center(
+                  child: Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text(
+                        'Belum ada target tabungan.\nKetuk + untuk membuat target pertama.',
+                        textAlign: TextAlign.center),
+                  ),
+                )
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 96),
+                  itemCount: tampil.length,
+                  itemBuilder: (_, i) {
+                    final e = tampil[i];
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(children: [
+                              const LingkaranIkonPastel(
+                                  ikon: Icons.savings,
+                                  pasangan: PasanganWarna(
+                                      Color(0xFF16B65B), Color(0xFFDDF4E9)),
+                                  ukuran: 48),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.start,
+                                  children: [
+                                    Text(e.nama,
+                                        style: const TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 16)),
+                                    ValueListenableBuilder<bool>(
+                                      valueListenable: nominalTersembunyi,
+                                      builder: (_, __, ___) => Text(
+                                          '${rpTampil(e.terkumpul)} dari '
+                                          '${rpTampil(e.target)} • '
+                                          '${persenTampil(e.persen * 100)}'),
+                                    ),
+                                    if (e.tanggalTarget != null)
+                                      Text(
+                                          'Target ${labelTanggal(e.tanggalTarget!)}',
+                                          style: const TextStyle(
+                                              color: Color(0xFF7FA08E),
+                                              fontSize: 12)),
+                                  ],
+                                ),
+                              ),
+                              PopupMenuButton<String>(
+                                onSelected: (aksi) async {
+                                  if (aksi == 'ubah') {
+                                    await _tambahAtauUbah(e);
+                                  } else if (aksi == 'hapus' &&
+                                      await _dialogYakin(
+                                          context,
+                                          'Hapus target?',
+                                          'Target "${e.nama}" dihapus. '
+                                              'Transaksi tidak ikut terhapus.',
+                                          'Hapus')) {
+                                    e
+                                      ..terhapus = true
+                                      ..diubahPada = DateTime.now()
+                                          .millisecondsSinceEpoch;
+                                    await _simpan();
+                                  }
+                                },
+                                itemBuilder: (_) => const [
+                                  PopupMenuItem(
+                                      value: 'ubah', child: Text('Ubah')),
+                                  PopupMenuItem(
+                                      value: 'hapus', child: Text('Hapus')),
+                                ],
+                              ),
+                            ]),
+                            const SizedBox(height: 12),
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(999),
+                              child: LinearProgressIndicator(
+                                value: e.persen,
+                                minHeight: 10,
+                                backgroundColor:
+                                    _hijau.withValues(alpha: 0.15),
+                                color: _hijau,
+                              ),
+                            ),
+                            const SizedBox(height: 10),
+                            Row(children: [
+                              Expanded(
+                                child: FilledButton.icon(
+                                  onPressed: () async {
+                                    final tambah = await _dialogNominal(
+                                        context, 'Tambah Tabungan',
+                                        label: 'Nominal ditabung');
+                                    if (tambah == null || tambah <= 0) {
+                                      return;
+                                    }
+                                    e
+                                      ..terkumpul =
+                                          (e.terkumpul + tambah)
+                                              .clamp(0, _maksSen)
+                                      ..diubahPada = DateTime.now()
+                                          .millisecondsSinceEpoch;
+                                    await _simpan();
+                                  },
+                                  icon: const Icon(Icons.add),
+                                  label: const Text('Tambah Dana'),
+                                ),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: OutlinedButton(
+                                  onPressed: () async {
+                                    final kurang = await _dialogNominal(
+                                        context, 'Kurangi Tabungan',
+                                        label: 'Nominal diambil');
+                                    if (kurang == null || kurang <= 0) {
+                                      return;
+                                    }
+                                    e
+                                      ..terkumpul =
+                                          (e.terkumpul - kurang)
+                                              .clamp(0, _maksSen)
+                                      ..diubahPada = DateTime.now()
+                                          .millisecondsSinceEpoch;
+                                    await _simpan();
+                                  },
+                                  child: const Text('Ambil Dana'),
+                                ),
+                              ),
+                            ]),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+    );
+  }
+}
+
+class HalamanRekening extends StatefulWidget {
+  const HalamanRekening(
+      {super.key, required this.data, required this.muatUlang});
+  final List<Transaksi> data;
+  final Future<void> Function() muatUlang;
+  @override
+  State<HalamanRekening> createState() => _HalamanRekeningState();
+}
+
+class _HalamanRekeningState extends State<HalamanRekening> {
+  List<Rekening> _daftar = [];
+  bool _memuat = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _muat();
+  }
+
+  Future<void> _muat() async {
+    var daftar = await FiturData.rekening(mentah: true);
+    if (daftar.where((e) => !e.terhapus).isEmpty) {
+      daftar = [
+        Rekening(
+            id: 'utama',
+            nama: 'Utama',
+            jenis: 'Tunai',
+            diubahPada: DateTime.now().millisecondsSinceEpoch)
+      ];
+      await FiturData.simpanRekening(daftar);
+    }
+    if (!mounted) return;
+    setState(() {
+      _daftar = daftar;
+      _memuat = false;
+    });
+  }
+
+  Future<void> _tambahAtauUbah([Rekening? lama]) async {
+    final nama = TextEditingController(text: lama?.nama ?? '');
+    final saldo = TextEditingController(
+        text: lama != null && lama.saldoAwal > 0
+            ? formatNominalSen(lama.saldoAwal)
+            : '');
+    var jenis = lama?.jenis ?? 'Bank';
+    final hasil = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: Text(lama == null ? 'Tambah Rekening' : 'Ubah Rekening'),
+          content: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+              controller: nama,
+              maxLength: 40,
+              textCapitalization: TextCapitalization.words,
+              decoration: const InputDecoration(
+                  labelText: 'Nama rekening',
+                  hintText: 'Contoh: BCA, DANA, Tunai'),
+            ),
+            DropdownButtonFormField<String>(
+              initialValue: jenis,
+              decoration: const InputDecoration(labelText: 'Jenis'),
+              items: const ['Tunai', 'Bank', 'Dompet Digital', 'Lainnya']
+                  .map((j) => DropdownMenuItem(value: j, child: Text(j)))
+                  .toList(),
+              onChanged: (v) => setDlg(() => jenis = v ?? jenis),
+            ),
+            TextField(
+              controller: saldo,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              inputFormatters: const [FormatNominalIndonesia()],
+              decoration: const InputDecoration(
+                  prefixText: 'Rp ',
+                  labelText: 'Saldo awal',
+                  helperText: 'Saldo sebelum transaksi dicatat di sini'),
+            ),
+          ]),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Batal')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Simpan')),
+          ],
+        ),
+      ),
+    );
+    if (hasil != true) return;
+    final bersih = nama.text.trim();
+    if (bersih.isEmpty) return;
+    final bentrok = _daftar.any((e) =>
+        !e.terhapus &&
+        e.id != lama?.id &&
+        e.nama.toLowerCase() == bersih.toLowerCase());
+    if (bentrok) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Nama rekening sudah ada.')));
+      }
+      return;
+    }
+    if (lama == null) {
+      if (_daftar.where((e) => !e.terhapus).length >= 20) return;
+      _daftar.add(Rekening(
+        id: _idFitur(),
+        nama: bersih,
+        jenis: jenis,
+        saldoAwal: parseNominalSen(saldo.text) ?? 0,
+        diubahPada: DateTime.now().millisecondsSinceEpoch,
+      ));
+    } else {
+      final namaLama = lama.nama;
+      lama
+        ..nama = bersih
+        ..jenis = jenis
+        ..saldoAwal = parseNominalSen(saldo.text) ?? 0
+        ..diubahPada = DateTime.now().millisecondsSinceEpoch;
+      if (namaLama != bersih) {
+        // Transaksi lama ikut pindah nama rekeningnya.
+        final d = await Db.db;
+        await d.update(
+            'transaksi',
+            {
+              'rekening': bersih,
+              'diubah_pada': DateTime.now().millisecondsSinceEpoch,
+            },
+            where: 'rekening = ?',
+            whereArgs: [namaLama]);
+        unawaited(Cloud.sinkronkan());
+      }
+    }
+    await FiturData.simpanRekening(_daftar);
+    await widget.muatUlang();
+    await _muat();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tampil = _daftar.where((e) => !e.terhapus).toList();
+    return Scaffold(
+      appBar: AppBar(title: const Text('Rekening')),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => _tambahAtauUbah(),
+        child: const Icon(Icons.add),
+      ),
+      body: _memuat
+          ? const Center(child: CircularProgressIndicator(color: _hijau))
+          : ListView.builder(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 96),
+              itemCount: tampil.length,
+              itemBuilder: (_, i) {
+                final e = tampil[i];
+                final saldo = FiturData.saldoRekening(e, widget.data);
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  child: ListTile(
+                    leading: const LingkaranIkonPastel(
+                        ikon: Icons.account_balance_wallet,
+                        pasangan: PasanganWarna(
+                            Color(0xFF399BE5), Color(0xFFDDEFFA)),
+                        ukuran: 50),
+                    title: Text(e.nama,
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                    subtitle: ValueListenableBuilder<bool>(
+                      valueListenable: nominalTersembunyi,
+                      builder: (_, __, ___) =>
+                          Text('${e.jenis} • Saldo ${rpTampil(saldo)}'),
+                    ),
+                    trailing: PopupMenuButton<String>(
+                      onSelected: (aksi) async {
+                        if (aksi == 'ubah') {
+                          await _tambahAtauUbah(e);
+                        } else if (aksi == 'hapus') {
+                          if (tampil.length <= 1) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                                const SnackBar(
+                                    content: Text(
+                                        'Minimal satu rekening harus ada.')));
+                            return;
+                          }
+                          if (await _dialogYakin(
+                              context,
+                              'Hapus rekening?',
+                              'Rekening "${e.nama}" dihapus dari daftar. '
+                                  'Transaksinya tetap ada.',
+                              'Hapus')) {
+                            e
+                              ..terhapus = true
+                              ..diubahPada =
+                                  DateTime.now().millisecondsSinceEpoch;
+                            await FiturData.simpanRekening(_daftar);
+                            await _muat();
+                          }
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(value: 'ubah', child: Text('Ubah')),
+                        PopupMenuItem(value: 'hapus', child: Text('Hapus')),
+                      ],
+                    ),
+                    onTap: () => _tambahAtauUbah(e),
+                  ),
+                );
+              },
+            ),
+    );
+  }
+}
+
+class HalamanHutang extends StatefulWidget {
+  const HalamanHutang({super.key});
+  @override
+  State<HalamanHutang> createState() => _HalamanHutangState();
+}
+
+class _HalamanHutangState extends State<HalamanHutang> {
+  List<HutangPiutang> _daftar = [];
+  bool _memuat = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _muat();
+  }
+
+  Future<void> _muat() async {
+    final daftar = await FiturData.hutang(mentah: true);
+    if (!mounted) return;
+    setState(() {
+      _daftar = daftar;
+      _memuat = false;
+    });
+  }
+
+  Future<void> _simpan() async {
+    await FiturData.simpanHutang(_daftar);
+    await _muat();
+  }
+
+  Future<void> _tambahAtauUbah([HutangPiutang? lama]) async {
+    final nama = TextEditingController(text: lama?.nama ?? '');
+    final jumlah = TextEditingController(
+        text: lama != null && lama.jumlah > 0
+            ? formatNominalSen(lama.jumlah)
+            : '');
+    final catatan = TextEditingController(text: lama?.catatan ?? '');
+    var jenis = lama?.jenis ?? 'hutang';
+    var tempo = lama?.jatuhTempo;
+    final hasil = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) => AlertDialog(
+          title: Text(lama == null ? 'Tambah Hutang/Piutang' : 'Ubah Catatan'),
+          content: SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              SegmentedButton<String>(
+                segments: const [
+                  ButtonSegment(value: 'hutang', label: Text('Hutang Saya')),
+                  ButtonSegment(value: 'piutang', label: Text('Piutang')),
+                ],
+                selected: {jenis},
+                onSelectionChanged: (v) => setDlg(() => jenis = v.first),
+              ),
+              TextField(
+                controller: nama,
+                maxLength: 60,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(
+                    labelText: 'Nama orang/pihak',
+                    hintText: 'Contoh: Budi'),
+              ),
+              TextField(
+                controller: jumlah,
+                keyboardType:
+                    const TextInputType.numberWithOptions(decimal: true),
+                inputFormatters: const [FormatNominalIndonesia()],
+                decoration: const InputDecoration(
+                    prefixText: 'Rp ', labelText: 'Jumlah'),
+              ),
+              TextField(
+                controller: catatan,
+                maxLength: 200,
+                decoration: const InputDecoration(
+                    labelText: 'Catatan (boleh kosong)'),
+              ),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final d = await showDatePicker(
+                    context: ctx,
+                    initialDate: tempo ?? DateTime.now(),
+                    firstDate: DateTime(2020),
+                    lastDate: DateTime(2100),
+                  );
+                  if (d != null) setDlg(() => tempo = d);
+                },
+                icon: const Icon(Icons.event),
+                label: Text(tempo == null
+                    ? 'Jatuh tempo (boleh kosong)'
+                    : 'Jatuh tempo ${labelTanggal(tempo!)}'),
+              ),
+            ]),
+          ),
+          actions: [
+            TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Batal')),
+            FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('Simpan')),
+          ],
+        ),
+      ),
+    );
+    if (hasil != true) return;
+    final bersih = nama.text.trim();
+    final nominal = parseNominalSen(jumlah.text) ?? 0;
+    if (bersih.isEmpty || nominal <= 0) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('Isi nama dan jumlah dulu ya.')));
+      }
+      return;
+    }
+    if (lama == null) {
+      if (_daftar.where((e) => !e.terhapus).length >= 100) return;
+      _daftar.add(HutangPiutang(
+        id: _idFitur(),
+        jenis: jenis,
+        nama: bersih,
+        jumlah: nominal,
+        jatuhTempo: tempo,
+        catatan: catatan.text.trim(),
+        diubahPada: DateTime.now().millisecondsSinceEpoch,
+      ));
+    } else {
+      lama
+        ..jenis = jenis
+        ..nama = bersih
+        ..jumlah = nominal
+        ..jatuhTempo = tempo
+        ..catatan = catatan.text.trim()
+        ..diubahPada = DateTime.now().millisecondsSinceEpoch;
+    }
+    await _simpan();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tampil = _daftar.where((e) => !e.terhapus).toList()
+      ..sort((a, b) {
+        if (a.lunas != b.lunas) return a.lunas ? 1 : -1;
+        final ta = a.jatuhTempo ?? DateTime(2100);
+        final tb = b.jatuhTempo ?? DateTime(2100);
+        return ta.compareTo(tb);
+      });
+    final totalHutang = tampil
+        .where((e) => e.jenis == 'hutang' && !e.lunas)
+        .fold(0, (s, e) => s + e.jumlah);
+    final totalPiutang = tampil
+        .where((e) => e.jenis == 'piutang' && !e.lunas)
+        .fold(0, (s, e) => s + e.jumlah);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Hutang & Piutang')),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => _tambahAtauUbah(),
+        child: const Icon(Icons.add),
+      ),
+      body: _memuat
+          ? const Center(child: CircularProgressIndicator(color: _hijau))
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 96),
+              children: [
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: nominalTersembunyi,
+                      builder: (_, __, ___) => Row(children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Hutang belum lunas'),
+                              Text(rpTampil(totalHutang),
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      color: _merah,
+                                      fontSize: 17)),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              const Text('Piutang belum lunas'),
+                              Text(rpTampil(totalPiutang),
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      color: _hijau,
+                                      fontSize: 17)),
+                            ],
+                          ),
+                        ),
+                      ]),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (tampil.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.all(24),
+                    child: Text(
+                        'Belum ada catatan hutang atau piutang.\nKetuk + untuk menambah.',
+                        textAlign: TextAlign.center),
+                  ),
+                for (final e in tampil)
+                  Card(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    child: ListTile(
+                      leading: LingkaranIkonPastel(
+                        ikon: e.jenis == 'hutang'
+                            ? Icons.arrow_upward
+                            : Icons.arrow_downward,
+                        pasangan: e.jenis == 'hutang'
+                            ? const PasanganWarna(
+                                Color(0xFFE05252), Color(0xFFFBE3E3))
+                            : const PasanganWarna(
+                                Color(0xFF16B65B), Color(0xFFDDF4E9)),
+                        ukuran: 48,
+                      ),
+                      title: Text(
+                          '${e.jenis == 'hutang' ? 'Hutang ke' : 'Piutang dari'} ${e.nama}',
+                          style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              decoration: e.lunas
+                                  ? TextDecoration.lineThrough
+                                  : null)),
+                      subtitle: ValueListenableBuilder<bool>(
+                        valueListenable: nominalTersembunyi,
+                        builder: (_, __, ___) => Text(
+                            '${rpTampil(e.jumlah)}'
+                            '${e.lunas ? ' • Lunas' : ''}'
+                            '${e.jatuhTempo != null ? ' • Jatuh tempo ${labelTanggal(e.jatuhTempo!)}' : ''}'
+                            '${e.lewatTempo ? ' • LEWAT TEMPO' : ''}'
+                            '${e.catatan.isEmpty ? '' : '\n${e.catatan}'}'),
+                      ),
+                      trailing: PopupMenuButton<String>(
+                        onSelected: (aksi) async {
+                          if (aksi == 'lunas') {
+                            e
+                              ..lunas = !e.lunas
+                              ..diubahPada =
+                                  DateTime.now().millisecondsSinceEpoch;
+                            await _simpan();
+                          } else if (aksi == 'ubah') {
+                            await _tambahAtauUbah(e);
+                          } else if (aksi == 'hapus' &&
+                              await _dialogYakin(context, 'Hapus catatan?',
+                                  'Catatan untuk "${e.nama}" dihapus.',
+                                  'Hapus')) {
+                            e
+                              ..terhapus = true
+                              ..diubahPada =
+                                  DateTime.now().millisecondsSinceEpoch;
+                            await _simpan();
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          PopupMenuItem(
+                              value: 'lunas',
+                              child: Text(e.lunas
+                                  ? 'Tandai belum lunas'
+                                  : 'Tandai lunas')),
+                          const PopupMenuItem(
+                              value: 'ubah', child: Text('Ubah')),
+                          const PopupMenuItem(
+                              value: 'hapus', child: Text('Hapus')),
+                        ],
+                      ),
+                      onTap: () => _tambahAtauUbah(e),
+                    ),
+                  ),
+              ],
+            ),
+    );
+  }
+}
+
+class HalamanKeamanan extends StatefulWidget {
+  const HalamanKeamanan({super.key});
+  @override
+  State<HalamanKeamanan> createState() => _HalamanKeamananState();
+}
+
+class _HalamanKeamananState extends State<HalamanKeamanan> {
+  bool _pin = false;
+  bool _biometrik = false;
+  bool _dukungBiometrik = false;
+  bool _memuat = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _muat();
+  }
+
+  Future<void> _muat() async {
+    final pin = await KunciAplikasi.pinAktif();
+    final bio = await KunciAplikasi.biometrikAktif();
+    final dukung = await KunciAplikasi.perangkatDukungBiometrik();
+    if (!mounted) return;
+    setState(() {
+      _pin = pin;
+      _biometrik = bio;
+      _dukungBiometrik = dukung;
+      _memuat = false;
+    });
+  }
+
+  Future<String?> _dialogPin(String judul) async {
+    final kontrol = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(judul),
+        content: TextField(
+          controller: kontrol,
+          autofocus: true,
+          obscureText: true,
+          keyboardType: TextInputType.number,
+          maxLength: 6,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+          decoration: const InputDecoration(
+              labelText: 'PIN 6 angka', counterText: ''),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Batal')),
+          FilledButton(
+            onPressed: () {
+              if (kontrol.text.length == 6) {
+                Navigator.pop(ctx, kontrol.text);
+              }
+            },
+            child: const Text('Lanjut'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _ubahPin(bool v) async {
+    if (v) {
+      final yakin = await _dialogYakin(
+          context,
+          'Nyalakan kunci PIN?',
+          'Aplikasi akan meminta PIN setiap dibuka. '
+              'Catat PIN-mu di tempat aman: kalau lupa, tidak ada '
+              'jalan pintas untuk membukanya dan data lokal harus '
+              'dihapus. PIN hanya tersimpan sebagai hash di HP ini.',
+          'Lanjut');
+      if (!yakin || !mounted) return;
+      final pin1 = await _dialogPin('Buat PIN baru');
+      if (pin1 == null || !mounted) return;
+      final pin2 = await _dialogPin('Ulangi PIN baru');
+      if (pin2 == null || !mounted) return;
+      if (pin1 != pin2) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            content: Text('PIN tidak sama, coba lagi.')));
+        return;
+      }
+      await KunciAplikasi.aturPin(pin1);
+    } else {
+      final pin = await _dialogPin('Masukkan PIN untuk mematikan');
+      if (pin == null || !mounted) return;
+      if (!await KunciAplikasi.cocok(pin)) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('PIN salah.')));
+        }
+        return;
+      }
+      await KunciAplikasi.matikan();
+    }
+    await _muat();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Keamanan')),
+      body: _memuat
+          ? const Center(child: CircularProgressIndicator(color: _hijau))
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(18, 12, 18, 32),
+              children: [
+                Card(
+                  child: Column(children: [
+                    SwitchListTile(
+                      secondary: const Icon(Icons.pin, color: _hijau),
+                      title: const Text('Kunci PIN'),
+                      subtitle: Text(_pin
+                          ? 'Aktif — PIN diminta saat aplikasi dibuka'
+                          : 'Mati'),
+                      value: _pin,
+                      activeThumbColor: _hijau,
+                      onChanged: _ubahPin,
+                    ),
+                    const Divider(height: 1, indent: 56),
+                    SwitchListTile(
+                      secondary:
+                          const Icon(Icons.fingerprint, color: _hijau),
+                      title: const Text('Buka dengan Biometrik'),
+                      subtitle: Text(!_pin
+                          ? 'Nyalakan kunci PIN dulu'
+                          : !_dukungBiometrik
+                              ? 'Perangkat tidak mendukung biometrik '
+                                  'atau belum ada sidik jari/wajah terdaftar'
+                              : _biometrik
+                                  ? 'Aktif — sidik jari/wajah bisa dipakai'
+                                  : 'Mati'),
+                      value: _biometrik,
+                      activeThumbColor: _hijau,
+                      onChanged: (!_pin || !_dukungBiometrik)
+                          ? null
+                          : (v) async {
+                              if (v &&
+                                  !await KunciAplikasi
+                                      .autentikasiBiometrik()) {
+                                if (mounted) {
+                                  ScaffoldMessenger.of(context)
+                                      .showSnackBar(const SnackBar(
+                                          content: Text(
+                                              'Biometrik gagal, fitur '
+                                              'tidak dinyalakan.')));
+                                }
+                                return;
+                              }
+                              await Db.simpanPengaturan(
+                                  'biometrik_aktif', v ? '1' : '0',
+                                  keCloud: false);
+                              await _muat();
+                            },
+                    ),
+                  ]),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                    'PIN dan biometrik hanya mengunci tampilan aplikasi '
+                    'di HP ini. Keduanya tidak dikirim ke internet dan '
+                    'tidak menggantikan kunci layar HP.',
+                    style: TextStyle(color: Color(0xFF7FA08E))),
+              ],
+            ),
+    );
+  }
+}
+
+class LayarKunci extends StatefulWidget {
+  const LayarKunci({super.key, required this.terbuka});
+  final VoidCallback terbuka;
+  @override
+  State<LayarKunci> createState() => _LayarKunciState();
+}
+
+class _LayarKunciState extends State<LayarKunci> {
+  final _kontrol = TextEditingController();
+  int _salah = 0;
+  DateTime? _tungguSampai;
+  bool _biometrik = false;
+
+  @override
+  void initState() {
+    super.initState();
+    KunciAplikasi.biometrikAktif().then((v) {
+      if (!mounted) return;
+      setState(() => _biometrik = v);
+      if (v) _cobaBiometrik();
+    });
+  }
+
+  Future<void> _cobaBiometrik() async {
+    if (await KunciAplikasi.autentikasiBiometrik() && mounted) {
+      widget.terbuka();
+    }
+  }
+
+  Future<void> _buka() async {
+    final tunggu = _tungguSampai;
+    if (tunggu != null && DateTime.now().isBefore(tunggu)) {
+      final detik = tunggu.difference(DateTime.now()).inSeconds + 1;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('Terlalu banyak PIN salah. Tunggu $detik detik.')));
+      return;
+    }
+    if (await KunciAplikasi.cocok(_kontrol.text)) {
+      widget.terbuka();
+      return;
+    }
+    _kontrol.clear();
+    setState(() {
+      _salah++;
+      if (_salah >= 5) {
+        _salah = 0;
+        _tungguSampai = DateTime.now().add(const Duration(seconds: 30));
+      }
+    });
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('PIN salah.')));
+    }
+  }
+
+  @override
+  void dispose() {
+    _kontrol.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(28),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              const LingkaranIkonPastel(
+                  ikon: Icons.lock,
+                  pasangan:
+                      PasanganWarna(Color(0xFF16B65B), Color(0xFFDDF4E9)),
+                  ukuran: 84,
+                  aktif: true),
+              const SizedBox(height: 18),
+              const Text('Green Wallet Terkunci',
+                  style: TextStyle(
+                      fontSize: 22, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              const Text('Masukkan PIN 6 angka untuk membuka.',
+                  textAlign: TextAlign.center),
+              const SizedBox(height: 22),
+              TextField(
+                controller: _kontrol,
+                autofocus: true,
+                obscureText: true,
+                keyboardType: TextInputType.number,
+                maxLength: 6,
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 24, letterSpacing: 8),
+                inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                decoration: const InputDecoration(
+                    labelText: 'PIN', counterText: ''),
+                onSubmitted: (_) => _buka(),
+              ),
+              const SizedBox(height: 16),
+              FilledButton.icon(
+                onPressed: _buka,
+                icon: const Icon(Icons.lock_open),
+                label: const Text('Buka'),
+              ),
+              if (_biometrik) ...[
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: _cobaBiometrik,
+                  icon: const Icon(Icons.fingerprint),
+                  label: const Text('Buka dengan Biometrik'),
+                ),
+              ],
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 // ------------------------------------------------ konfirmasi notifikasi
 /// Lembar konfirmasi draf dari notifikasi. TIDAK ada yang tersimpan
@@ -5357,7 +7437,7 @@ class _KonfirmasiNotifState extends State<KonfirmasiNotif> {
                         SizedBox(height: 4),
                         Text(
                             'Kami menemukan transaksi terbaru dari '
-                            'notifikasi bank/e-wallet kamu. Periksa '
+                            'notifikasi bank/dompet digital kamu. Periksa '
                             'dulu — belum ada yang tersimpan.',
                             style: TextStyle(color: Color(0xFF7FA08E))),
                       ],
@@ -5387,14 +7467,11 @@ class _KonfirmasiNotifState extends State<KonfirmasiNotif> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Row(children: [
-                            CircleAvatar(
-                              backgroundColor:
-                                  latarKategori(d.kategori, d.jenis),
-                              child: Icon(
-                                  ikonKategori(d.kategori, d.jenis),
-                                  color:
-                                      warnaKategori(d.kategori, d.jenis)),
-                            ),
+                            LingkaranIkonKategori(
+                                kategori: d.kategori,
+                                jenis: d.jenis,
+                                ukuran: 48,
+                                aktif: true),
                             const SizedBox(width: 12),
                             Expanded(
                               child: Column(
@@ -5447,7 +7524,20 @@ class _KonfirmasiNotifState extends State<KonfirmasiNotif> {
                                 isExpanded: true,
                                 items: pilihan
                                     .map((k) => DropdownMenuItem(
-                                        value: k, child: Text(k)))
+                                          value: k,
+                                          child: Row(
+                                            mainAxisSize:
+                                                MainAxisSize.min,
+                                            children: [
+                                              LingkaranIkonKategori(
+                                                  kategori: k,
+                                                  jenis: d.jenis,
+                                                  ukuran: 28),
+                                              const SizedBox(width: 8),
+                                              Flexible(child: Text(k)),
+                                            ],
+                                          ),
+                                        ))
                                     .toList(),
                                 onChanged: (v) => setState(
                                     () => d.kategori = v ?? d.kategori),
@@ -5479,7 +7569,7 @@ class _KonfirmasiNotifState extends State<KonfirmasiNotif> {
                             alignment: Alignment.centerRight,
                             child: TextButton(
                               onPressed: () => _editDetail(d),
-                              child: const Text('Edit Detail'),
+                              child: const Text('Ubah Detail'),
                             ),
                           ),
                         ],
@@ -5512,6 +7602,8 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
   late final TextEditingController _jumlah;
   late final TextEditingController _catatan;
   List<Pocket> _pocket = [];
+  String _rekening = 'Utama';
+  List<Rekening> _daftarRekening = [];
 
   List<String> get _pilihan => [
         ...(_jenis == 'pemasukan' ? sumberPemasukan : kategoriPengeluaran),
@@ -5534,7 +7626,9 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
             ? formatNominalSen(a.jumlah)
             : '');
     _catatan = TextEditingController(text: a?.catatan ?? '');
+    _rekening = a?.rekening ?? 'Utama';
     _muatPocket();
+    _muatRekening();
   }
 
   Future<void> _muatPocket() async {
@@ -5553,13 +7647,25 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
     });
   }
 
+  Future<void> _muatRekening() async {
+    final daftar = await FiturData.rekening();
+    if (!mounted) return;
+    setState(() {
+      _daftarRekening = daftar;
+      if (!daftar.any((r) => r.nama == _rekening)) {
+        _rekening = daftar.first.nama;
+      }
+    });
+  }
+
   Future<void> _dialogPocket([Pocket? lama]) async {
     final nama = TextEditingController(text: lama?.nama ?? '');
     var ikon = lama?.ikon ?? 'lainnya';
     var ikonManual = lama != null;
+    var warnaManual = lama != null;
     var pasangan = lama != null
         ? pasanganUntukWarna(Color(lama.warna))
-        : pilihanPasanganPocket.first;
+        : pasanganBawaanIkonPocket(ikon);
     // Warna pocket lama di luar palet tetap ditampilkan sebagai pilihan.
     final palet = <PasanganWarna>[
       if (!pilihanPasanganPocket
@@ -5573,7 +7679,7 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
         builder: (ctx, setDlg) => AlertDialog(
           insetPadding:
               const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-          title: Text(lama == null ? 'Tambah Pocket' : 'Edit Pocket'),
+          title: Text(lama == null ? 'Tambah Kantong' : 'Ubah Kantong'),
           content: SizedBox(
             width: double.maxFinite,
             height: (MediaQuery.sizeOf(ctx).height * 0.72).clamp(420, 620),
@@ -5583,17 +7689,22 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                 maxLength: 40,
                 textCapitalization: TextCapitalization.words,
                 onChanged: (v) => setDlg(() {
-                  if (!ikonManual) ikon = saranIkonPocket(v);
+                  if (!ikonManual) {
+                    ikon = saranIkonPocket(v);
+                    if (!warnaManual) {
+                      pasangan = pasanganBawaanIkonPocket(ikon);
+                    }
+                  }
                 }),
                 decoration: const InputDecoration(
-                    labelText: 'Nama pocket', hintText: 'Contoh: Skincare'),
+                    labelText: 'Nama kantong', hintText: 'Contoh: Perawatan Kulit'),
               ),
               if (!ikonManual && nama.text.trim().isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(top: 4),
                   child: Align(
                     alignment: Alignment.centerLeft,
-                    child: Text('Ikon disarankan otomatis dari nama pocket.',
+                    child: Text('Ikon disarankan otomatis dari nama kantong.',
                         style: Theme.of(ctx).textTheme.bodySmall),
                   ),
                 ),
@@ -5601,16 +7712,11 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
               // Pratinjau sama seperti ubin kategori halaman awal:
               // lingkaran pastel besar + ikon solid besar.
               Row(children: [
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 250),
-                  width: 72,
-                  height: 72,
-                  decoration: BoxDecoration(
-                      color: pasangan.latar, shape: BoxShape.circle),
-                  child: Icon(
-                      pilihanIkonPocket[ikon] ?? Icons.more_horiz,
-                      color: pasangan.ikon,
-                      size: 40),
+                LingkaranIkonPastel(
+                  ikon: pilihanIkonPocket[ikon] ?? Icons.help_center,
+                  pasangan: pasangan,
+                  ukuran: 72,
+                  aktif: true,
                 ),
                 const SizedBox(width: 14),
                 Expanded(
@@ -5619,13 +7725,13 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                     children: [
                       Text(
                           nama.text.trim().isEmpty
-                              ? 'Pocket baru'
+                              ? 'Kantong baru'
                               : nama.text.trim(),
                           style: const TextStyle(
                               fontSize: 17,
                               fontWeight: FontWeight.bold)),
                       const Text(
-                          'Ikon & latar otomatis berpasangan',
+                          'Lingkaran pastel + warna otomatis berpasangan',
                           style: TextStyle(fontSize: 12)),
                     ],
                   ),
@@ -5652,42 +7758,53 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                           crossAxisCount: 4,
                           mainAxisSpacing: 14,
                           crossAxisSpacing: 10,
-                          childAspectRatio: 0.92,
+                          childAspectRatio: 0.78,
                         ),
                         itemCount: pilihanIkonPocket.length,
                         itemBuilder: (_, i) {
                           final e =
                               pilihanIkonPocket.entries.elementAt(i);
                           final aktif = ikon == e.key;
+                          final pasanganIkon = aktif
+                              ? pasangan
+                              : pasanganBawaanIkonPocket(e.key);
                           return GestureDetector(
                             onTap: () => setDlg(() {
                               ikon = e.key;
                               ikonManual = true;
+                              if (!warnaManual) {
+                                pasangan =
+                                    pasanganBawaanIkonPocket(e.key);
+                              }
                             }),
                             child: AnimatedScale(
                               scale: aktif ? 1.08 : 1.0,
                               duration:
                                   const Duration(milliseconds: 220),
                               curve: Curves.easeOutBack,
-                              child: Center(
-                                child: AnimatedContainer(
-                                  duration: const Duration(
-                                      milliseconds: 250),
-                                  width: 64,
-                                  height: 64,
-                                  decoration: BoxDecoration(
-                                    color: pasangan.latar,
-                                    shape: BoxShape.circle,
-                                    border: Border.all(
-                                      color: aktif
-                                          ? _hijau
-                                          : Colors.transparent,
-                                      width: 2.6,
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  LingkaranIkonPastel(
+                                    ikon: e.value,
+                                    pasangan: pasanganIkon,
+                                    ukuran: 58,
+                                    aktif: aktif,
+                                  ),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    labelIkon(e.key),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: aktif
+                                          ? FontWeight.bold
+                                          : FontWeight.normal,
                                     ),
                                   ),
-                                  child: Icon(e.value,
-                                      color: pasangan.ikon, size: 34),
-                                ),
+                                ],
                               ),
                             ),
                           );
@@ -5702,8 +7819,10 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                         runSpacing: 12,
                         children: palet
                             .map((pasanganPilihan) => GestureDetector(
-                                  onTap: () => setDlg(
-                                      () => pasangan = pasanganPilihan),
+                                  onTap: () => setDlg(() {
+                                      pasangan = pasanganPilihan;
+                                      warnaManual = true;
+                                    }),
                                   child: Container(
                                     width: 50,
                                     height: 50,
@@ -5777,7 +7896,7 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
         k.toLowerCase() != lama?.nama.toLowerCase());
     if (bentrok) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
-          content: Text('Nama pocket sudah ada di jenis ini.')));
+          content: Text('Nama kantong sudah ada di jenis ini.')));
       return;
     }
     final namaLama = lama?.nama;
@@ -5833,6 +7952,7 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
       kategori: _kategori,
       catatan: _catatan.text.trim(),
       tanggal: _tanggal,
+      rekening: _rekening,
     ));
     if (mounted) Navigator.pop(context, true);
   }
@@ -5841,7 +7961,7 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
   Widget build(BuildContext context) {
     final edit = widget.awal?.id != null;
     return Scaffold(
-      appBar: AppBar(title: Text(edit ? 'Edit Transaksi' : 'Tambah Transaksi')),
+      appBar: AppBar(title: Text(edit ? 'Ubah Transaksi' : 'Tambah Transaksi')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
         children: [
@@ -5892,7 +8012,7 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
               child: OutlinedButton.icon(
                 onPressed: _scanDiFormulir,
                 icon: const Icon(Icons.document_scanner),
-                label: const Text('Scan Struk'),
+                label: const Text('Pindai Struk'),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: _hijau,
                   side: const BorderSide(color: _hijau, width: 1.4),
@@ -5917,10 +8037,10 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                 physics: const NeverScrollableScrollPhysics(),
                 gridDelegate:
                     const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 3,
-                  mainAxisSpacing: 14,
-                  crossAxisSpacing: 10,
-                  childAspectRatio: 0.92,
+                  crossAxisCount: 4,
+                  mainAxisSpacing: 16,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 0.80,
                 ),
                 itemCount: _pilihan.length + 1,
                 itemBuilder: (_, i) {
@@ -5929,24 +8049,26 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                       onTap: () => _dialogPocket(),
                       child: Column(children: [
                         Container(
-                          width: 62,
-                          height: 62,
+                          width: 60,
+                          height: 60,
                           decoration: BoxDecoration(
+                            color: _hijau.withValues(alpha: 0.14),
                             shape: BoxShape.circle,
                             border: Border.all(color: _hijau, width: 2),
                           ),
                           child: const Icon(Icons.add, color: _hijau, size: 30),
                         ),
                         const SizedBox(height: 7),
-                        const Text('Tambah Pocket',
+                        const Text('Tambah Kantong',
                             textAlign: TextAlign.center,
-                            style: TextStyle(fontSize: 12)),
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11.5)),
                       ]),
                     );
                   }
                   final k = _pilihan[i];
                   final aktif = _kategori == k;
-                  final warna = warnaKategori(k, _jenis);
                   final pocketSaya = cariPocket(k, _jenis);
                   return GestureDetector(
                     onTap: () => setState(() => _kategori = k),
@@ -5959,27 +8081,20 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                       curve: Curves.easeOutBack,
                       child: Column(
                         children: [
-                          AnimatedContainer(
-                            duration: const Duration(milliseconds: 250),
-                            width: 62,
-                            height: 62,
-                            decoration: BoxDecoration(
-                              color: latarKategori(k, _jenis),
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                color: aktif ? _hijau : Colors.transparent,
-                                width: 2.4,
-                              ),
-                            ),
-                            child: Icon(ikonKategori(k, _jenis),
-                                color: warna, size: 29),
+                          LingkaranIkonKategori(
+                            kategori: k,
+                            jenis: _jenis,
+                            ukuran: 60,
+                            aktif: aktif,
                           ),
                           const SizedBox(height: 7),
                           Text(
                             k == 'Makanan & Minuman' ? 'Makanan' : k,
                             textAlign: TextAlign.center,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              fontSize: 12,
+                              fontSize: 11.5,
                               fontWeight: aktif
                                   ? FontWeight.bold
                                   : FontWeight.normal,
@@ -5994,6 +8109,25 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
             ),
           ),
           const SizedBox(height: 16),
+          Muncul(
+            indeks: 4,
+            child: DropdownButtonFormField<String>(
+              initialValue: _daftarRekening.any((r) => r.nama == _rekening)
+                  ? _rekening
+                  : null,
+              decoration: const InputDecoration(
+                labelText: 'Rekening',
+                prefixIcon: Icon(Icons.account_balance_wallet),
+              ),
+              items: _daftarRekening
+                  .map((r) => DropdownMenuItem(
+                      value: r.nama, child: Text('${r.nama} • ${r.jenis}')))
+                  .toList(),
+              onChanged: (v) =>
+                  setState(() => _rekening = v ?? _rekening),
+            ),
+          ),
+          const SizedBox(height: 12),
           Muncul(
             indeks: 4,
             child: TextField(
