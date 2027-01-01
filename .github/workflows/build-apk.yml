@@ -36,7 +36,7 @@ jobs:
       # pubspec di repo tidak perlu diubah manual dari HP.
       - name: Tambah paket Firebase (login Google + Firestore)
         run: |
-          flutter pub add 'firebase_core:^5.3.0' 'firebase_auth:^7.2.0' 'google_sign_in:^7.2.0' 'cloud_firestore:^7.3.0' 'google_mlkit_barcode_scanning:^1.0.3'
+          flutter pub add 'firebase_core:^5.3.0' 'firebase_auth:^7.2.0' 'google_sign_in:^7.2.0' 'cloud_firestore:^7.3.0' 'google_mlkit_barcode_scanning:^1.0.3' 'flutter_local_notifications:18.0.1' 'timezone:^0.9.4'
           flutter pub add --dev 'flutter_launcher_icons:^0.14.4'
 
       # Ikon dompet hijau: upload gambarnya sebagai icon.png di root repo.
@@ -55,6 +55,56 @@ jobs:
           else
             echo "icon.png di root repo belum ada, ikon lama dipakai"
           fi
+
+      # Notifikasi pengingat lokal: izin + receiver terjadwal di
+      # manifest, desugaring wajib plugin. Jadwal inexact, jadi
+      # TIDAK meminta izin alarm persis.
+      - name: Pasang notifikasi pengingat (manifest + desugaring)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          m = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          t = m.read_text()
+          for izin in ["POST_NOTIFICATIONS", "RECEIVE_BOOT_COMPLETED", "VIBRATE"]:
+              if izin not in t:
+                  t = t.replace("<application",
+                      f'<uses-permission android:name="android.permission.{izin}"/>\n    <application', 1)
+          if "ScheduledNotificationReceiver" not in t:
+              receiver = """
+                  <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />
+                  <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+                          <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                          <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
+                      </intent-filter>
+                  </receiver>
+              """
+              t = t.replace("</application>", receiver + "    </application>", 1)
+          m.write_text(t)
+          # Desugaring di build.gradle.kts (atau .gradle lama)
+          kts = pathlib.Path("android/app/build.gradle.kts")
+          groovy = pathlib.Path("android/app/build.gradle")
+          if kts.exists():
+              g = kts.read_text()
+              if "isCoreLibraryDesugaringEnabled" not in g:
+                  if "compileOptions" in g:
+                      g = re.sub(r"(compileOptions\s*\{)", r"\1\n        isCoreLibraryDesugaringEnabled = true", g, count=1)
+                  else:
+                      g = re.sub(r"(?m)^(android\s*\{)", r"\1\n    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }", g, count=1)
+              if "desugar_jdk_libs" not in g:
+                  g += '\ndependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")\n}\n'
+              kts.write_text(g)
+          elif groovy.exists():
+              g = groovy.read_text()
+              if "coreLibraryDesugaringEnabled" not in g:
+                  g = re.sub(r"(?m)^(android\s*\{)", r"\1\n    compileOptions { coreLibraryDesugaringEnabled true }", g, count=1)
+              if "desugar_jdk_libs" not in g:
+                  g += "\ndependencies { coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.0.4' }\n"
+              groovy.write_text(g)
+          print("manifest notifikasi + desugaring terpasang")
+          PY
 
       # Plugin google-services: wajib ada android/app/google-services.json
       # dari Firebase Console. Tanpa file itu build tetap jalan

@@ -3,7 +3,8 @@
 // Paket: sqflite, path_provider, image_picker,
 //        google_mlkit_text_recognition,
 //        firebase_core, firebase_auth, google_sign_in,
-//        cloud_firestore, google_mlkit_barcode_scanning
+//        cloud_firestore, google_mlkit_barcode_scanning,
+//        flutter_local_notifications, timezone
 // Login Google (Gmail) + sinkron cloud per akun (Firestore
 // users/{uid}/...). Data lokal SQLite tetap cache offline.
 import 'dart:async';
@@ -19,6 +20,9 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:timezone/data/latest_all.dart' as tzdata;
+import 'package:timezone/timezone.dart' as tz;
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:google_mlkit_barcode_scanning/google_mlkit_barcode_scanning.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
@@ -35,6 +39,7 @@ Future<void> main() async {
     // mode tamu/offline, tombol login menampilkan pesan jelas.
     Cloud.siap = false;
   }
+  await Pengingat.inisialisasi();
   runApp(const GreenWalletApp());
 }
 
@@ -367,6 +372,186 @@ class Transaksi {
 }
 
 // ---------------------------------------------------------------- database
+
+// ---------------------------------------------------------------- pengingat
+/// Notifikasi lokal beneran (bukan toggle pajangan): pengingat
+/// harian catat pengeluaran + peringatan anggaran bulan ini.
+/// Jadwal inexactAllowWhileIdle: tidak butuh izin alarm persis,
+/// Android boleh menggeser beberapa menit saat HP idle.
+/// Tap notifikasi membuka aplikasi (payload tidak membawa data
+/// pribadi; isi notifikasi generik tanpa nominal/nama akun).
+class Pengingat {
+  static final _plugin = FlutterLocalNotificationsPlugin();
+  static bool _siap = false;
+  static const _idHarian = 1001;
+  static const _idAnggaran = 1002;
+  static const _idTes = 1003;
+
+  static const _detail = NotificationDetails(
+    android: AndroidNotificationDetails(
+      'pengingat_green_wallet',
+      'Pengingat Green Wallet',
+      channelDescription:
+          'Pengingat catat pengeluaran dan anggaran bulanan',
+      importance: Importance.high,
+      priority: Priority.high,
+      icon: '@mipmap/ic_launcher',
+    ),
+  );
+
+  static Future<void> inisialisasi() async {
+    if (_siap) return;
+    try {
+      tzdata.initializeTimeZones();
+      // Zona lokal perangkat: pakai offset saat ini untuk memilih
+      // zona IANA terdekat dari database timezone. Indonesia tidak
+      // mengenal DST, jadi pemetaan offset ini stabil.
+      final offset = DateTime.now().timeZoneOffset;
+      tz.Location? cocok;
+      for (final lokasi in tz.timeZoneDatabase.locations.values) {
+        if (tz.TZDateTime.now(lokasi).timeZoneOffset == offset &&
+            (lokasi.name.startsWith('Asia/') ||
+                lokasi.name == 'UTC')) {
+          cocok = lokasi;
+          if (lokasi.name.startsWith('Asia/')) break;
+        }
+      }
+      tz.setLocalLocation(cocok ?? tz.UTC);
+      await _plugin.initialize(
+        const InitializationSettings(
+          android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        ),
+      );
+      _siap = true;
+    } catch (_) {
+      _siap = false; // aplikasi tetap jalan tanpa notifikasi
+    }
+  }
+
+  /// Minta izin notifikasi Android 13+. True bila diizinkan
+  /// (atau Android lama yang tidak butuh izin runtime).
+  static Future<bool> mintaIzin() async {
+    await inisialisasi();
+    if (!_siap) return false;
+    try {
+      final android = _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      if (android == null) return false;
+      final hasil = await android.requestNotificationsPermission();
+      return hasil ?? true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> izinAktif() async {
+    await inisialisasi();
+    if (!_siap) return false;
+    try {
+      final android = _plugin.resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin>();
+      return await android?.areNotificationsEnabled() ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static tz.TZDateTime _berikutnya(int jam, int menit) {
+    final kini = tz.TZDateTime.now(tz.local);
+    var target =
+        tz.TZDateTime(tz.local, kini.year, kini.month, kini.day, jam, menit);
+    if (!target.isAfter(kini)) {
+      target = target.add(const Duration(days: 1));
+    }
+    return target;
+  }
+
+  /// Jadwalkan ulang dari pengaturan tersimpan. Dipanggil saat
+  /// aplikasi dibuka, toggle/jam berubah, anggaran berubah, dan
+  /// sesudah sinkron cloud (pengaturan akun bisa berubah).
+  /// [pengeluaranBulanIni] & [anggaran] dalam sen.
+  static Future<void> jadwalkanUlang({
+    required bool aktif,
+    required int jam,
+    required int menit,
+    required bool pengingatAnggaran,
+    required int pengeluaranBulanIni,
+    required int anggaran,
+  }) async {
+    await inisialisasi();
+    if (!_siap) return;
+    try {
+      await _plugin.cancel(_idHarian);
+      await _plugin.cancel(_idAnggaran);
+      if (!aktif) return;
+      await _plugin.zonedSchedule(
+        _idHarian,
+        'Sudah catat pengeluaran hari ini? 💚',
+        'Ketuk untuk membuka Green Wallet dan catat '
+            'pengeluaranmu sebelum lupa.',
+        _berikutnya(jam, menit),
+        _detail,
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
+        matchDateTimeComponents: DateTimeComponents.time,
+        payload: 'pengingat_harian',
+      );
+      // Anggaran: ingatkan sekali besok pagi bila sudah >=80%
+      // terpakai; dijadwalkan ulang tiap aplikasi dibuka/diubah
+      // sehingga berhenti sendiri bila anggaran dinaikkan.
+      if (pengingatAnggaran &&
+          anggaran > 0 &&
+          pengeluaranBulanIni >= anggaran * 0.8) {
+        final persen = (pengeluaranBulanIni / anggaran * 100).round();
+        await _plugin.zonedSchedule(
+          _idAnggaran,
+          persen >= 100
+              ? 'Anggaran bulan ini sudah terlampaui ⚠️'
+              : 'Anggaran bulan ini $persen% terpakai ⚠️',
+          'Ketuk untuk cek sisa anggaranmu di Green Wallet.',
+          _berikutnya(8, 0),
+          _detail,
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          payload: 'pengingat_anggaran',
+        );
+      }
+    } catch (_) {
+      // Izin ditolak / OEM membatasi: jangan crash-kan aplikasi.
+    }
+  }
+
+  static Future<void> batalkanSemua() async {
+    await inisialisasi();
+    if (!_siap) return;
+    try {
+      await _plugin.cancel(_idHarian);
+      await _plugin.cancel(_idAnggaran);
+      await _plugin.cancel(_idTes);
+    } catch (_) {}
+  }
+
+  /// Notifikasi tes langsung, untuk membuktikan izin + channel
+  /// bekerja di HP pengguna.
+  static Future<bool> tes() async {
+    if (!await mintaIzin()) return false;
+    try {
+      await _plugin.show(
+        _idTes,
+        'Pengingat Green Wallet aktif 💚',
+        'Begini tampilan pengingat harianmu nanti.',
+        _detail,
+        payload: 'pengingat_tes',
+      );
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
 class Db {
   static Database? _db;
 
@@ -562,10 +747,12 @@ class Db {
     await d.delete('pocket');
     pocketCache = [];
     await d.delete('pengaturan',
-        where: 'kunci IN (?, ?, ?, ?, ?)',
+        where: 'kunci IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         whereArgs: [
           'anggaran',
           'notifikasi',
+          'notif_jam',
+          'notif_anggaran',
           'mode_gelap',
           'pengaturan_cap',
           'pemilik_uid',
@@ -623,7 +810,13 @@ class Db {
     await d.insert('pengaturan', {'kunci': kunci, 'nilai': nilai},
         conflictAlgorithm: ConflictAlgorithm.replace);
     if (keCloud &&
-        const {'anggaran', 'notifikasi', 'mode_gelap'}.contains(kunci)) {
+        const {
+            'anggaran',
+            'notifikasi',
+            'notif_jam',
+            'notif_anggaran',
+            'mode_gelap'
+          }.contains(kunci)) {
       await d.insert(
           'pengaturan',
           {
@@ -699,6 +892,7 @@ class Cloud {
     await _siapkanGoogle();
     await GoogleSignIn.instance.signOut();
     await FirebaseAuth.instance.signOut();
+    await Pengingat.batalkanSemua();
     // Data akun tidak boleh terlihat mode tamu/pengguna berikutnya
     // di HP yang sama. Salinan cloud tetap utuh.
     await Db.kosongkan();
@@ -712,6 +906,7 @@ class Cloud {
   static Future<void> _siapkanAkun(User u) async {
     final pemilik = await Db.ambilPengaturan('pemilik_uid');
     if (pemilik != null && pemilik != u.uid) {
+      await Pengingat.batalkanSemua();
       await Db.kosongkan();
     }
     await Db.simpanPengaturan('pemilik_uid', u.uid, keCloud: false);
@@ -845,7 +1040,13 @@ class Cloud {
           (setSnap.data()?['diubah_pada'] as num?)?.toInt() ?? 0;
       if (setSnap.exists && capJauh > capLokal) {
         final m = setSnap.data()!;
-        for (final k in ['anggaran', 'notifikasi', 'mode_gelap']) {
+        for (final k in [
+          'anggaran',
+          'notifikasi',
+          'notif_jam',
+          'notif_anggaran',
+          'mode_gelap'
+        ]) {
           if (m[k] != null) {
             // Cloud lama: anggaran rupiah bulat. Cloud baru membawa
             // anggaran_sen yang persis termasuk desimal.
@@ -865,6 +1066,10 @@ class Cloud {
           'anggaran_sen': '$anggaranSen',
           'notifikasi':
               await Db.ambilPengaturan('notifikasi') ?? '1',
+          'notif_jam':
+              await Db.ambilPengaturan('notif_jam') ?? '20:00',
+          'notif_anggaran':
+              await Db.ambilPengaturan('notif_anggaran') ?? '1',
           'mode_gelap':
               await Db.ambilPengaturan('mode_gelap') ?? '0',
           'diubah_pada': capLokal,
@@ -2101,6 +2306,8 @@ class _KerangkaState extends State<Kerangka> {
   DateTime _bulan = DateTime(DateTime.now().year, DateTime.now().month);
   int _anggaran = 0;
   bool _notifikasi = true;
+  TimeOfDay _jamPengingat = const TimeOfDay(hour: 20, minute: 0);
+  bool _notifAnggaran = true;
   Uint8List? _fotoProfil;
 
   @override
@@ -2118,16 +2325,45 @@ class _KerangkaState extends State<Kerangka> {
     final data = await Db.semua();
     final anggaran = await Db.ambilPengaturan('anggaran');
     final notif = await Db.ambilPengaturan('notifikasi');
+    final jamTeks = await Db.ambilPengaturan('notif_jam');
+    final notifAnggaran = await Db.ambilPengaturan('notif_anggaran');
     final foto = await Db.ambilFotoProfil();
     if (!mounted) return;
     setState(() {
       _semua = data;
       _anggaran = int.tryParse(anggaran ?? '') ?? 0;
       _notifikasi = notif != '0';
+      final bagianJam = (jamTeks ?? '20:00').split(':');
+      final jam = int.tryParse(bagianJam.first) ?? 20;
+      final menit =
+          bagianJam.length > 1 ? int.tryParse(bagianJam[1]) ?? 0 : 0;
+      _jamPengingat = TimeOfDay(
+          hour: jam.clamp(0, 23), minute: menit.clamp(0, 59));
+      _notifAnggaran = notifAnggaran != '0';
       _fotoProfil = foto.terhapus ? null : decodeFotoProfil(foto.base64);
       _memuat = false;
     });
+    unawaited(_jadwalkanPengingat());
   }
+
+  int get _pengeluaranBulanBerjalan {
+    final kini = DateTime.now();
+    return _semua
+        .where((t) =>
+            !t.masuk &&
+            t.tanggal.year == kini.year &&
+            t.tanggal.month == kini.month)
+        .fold(0, (s, t) => s + t.jumlah);
+  }
+
+  Future<void> _jadwalkanPengingat() => Pengingat.jadwalkanUlang(
+        aktif: _notifikasi,
+        jam: _jamPengingat.hour,
+        menit: _jamPengingat.minute,
+        pengingatAnggaran: _notifAnggaran,
+        pengeluaranBulanIni: _pengeluaranBulanBerjalan,
+        anggaran: _anggaran,
+      );
 
   List<Transaksi> get _bulanIni => _semua
       .where((t) =>
@@ -2151,9 +2387,8 @@ class _KerangkaState extends State<Kerangka> {
     await _bukaTambah(awal: draf);
   }
 
-  void _geserBulan(int delta) {
-    setState(
-        () => _bulan = DateTime(_bulan.year, _bulan.month + delta));
+  void _pilihBulan(DateTime bulan) {
+    setState(() => _bulan = DateTime(bulan.year, bulan.month));
   }
 
   Future<void> _ubahFotoProfil(Uint8List? bytes) async {
@@ -2173,7 +2408,7 @@ class _KerangkaState extends State<Kerangka> {
         data: _bulanIni,
         semua: _semua,
         anggaran: _anggaran,
-        geserBulan: _geserBulan,
+        pilihBulan: _pilihBulan,
         scan: _scan,
         bukaTransaksi: (t) => _bukaTambah(awal: t),
         lihatSemua: () => setState(() => _tab = 1),
@@ -2201,14 +2436,40 @@ class _KerangkaState extends State<Kerangka> {
         gelap: widget.gelap,
         ubahGelap: widget.ubahGelap,
         notifikasi: _notifikasi,
-        ubahNotifikasi: (v) {
+        ubahNotifikasi: (v) async {
+          if (v && !await Pengingat.mintaIzin()) {
+            if (mounted) {
+              ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+                  content: Text(
+                      'Izin notifikasi ditolak. Aktifkan di '
+                      'Pengaturan HP > Aplikasi > Green Wallet > '
+                      'Notifikasi, lalu coba lagi.')));
+            }
+            return;
+          }
           setState(() => _notifikasi = v);
-          Db.simpanPengaturan('notifikasi', v ? '1' : '0');
+          await Db.simpanPengaturan('notifikasi', v ? '1' : '0');
+          await _jadwalkanPengingat();
+        },
+        jamPengingat: _jamPengingat,
+        ubahJamPengingat: (jam) async {
+          setState(() => _jamPengingat = jam);
+          final teks = '${jam.hour.toString().padLeft(2, '0')}:'
+              '${jam.minute.toString().padLeft(2, '0')}';
+          await Db.simpanPengaturan('notif_jam', teks);
+          await _jadwalkanPengingat();
+        },
+        notifAnggaran: _notifAnggaran,
+        ubahNotifAnggaran: (v) async {
+          setState(() => _notifAnggaran = v);
+          await Db.simpanPengaturan('notif_anggaran', v ? '1' : '0');
+          await _jadwalkanPengingat();
         },
         anggaran: _anggaran,
-        ubahAnggaran: (v) {
+        ubahAnggaran: (v) async {
           setState(() => _anggaran = v);
-          Db.simpanPengaturan('anggaran', '$v');
+          await Db.simpanPengaturan('anggaran', '$v');
+          await _jadwalkanPengingat();
         },
         data: _semua,
         keluar: widget.keluar,
@@ -2311,7 +2572,7 @@ class Beranda extends StatelessWidget {
     required this.data,
     required this.semua,
     required this.anggaran,
-    required this.geserBulan,
+    required this.pilihBulan,
     required this.scan,
     required this.bukaTransaksi,
     required this.lihatSemua,
@@ -2324,7 +2585,7 @@ class Beranda extends StatelessWidget {
   final List<Transaksi> data;
   final List<Transaksi> semua;
   final int anggaran;
-  final ValueChanged<int> geserBulan;
+  final ValueChanged<DateTime> pilihBulan;
   final VoidCallback scan;
   final ValueChanged<Transaksi> bukaTransaksi;
   final VoidCallback lihatSemua;
@@ -2369,11 +2630,18 @@ class Beranda extends StatelessWidget {
                     ],
                   ),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.notifications),
-                  onPressed: () => ScaffoldMessenger.of(context)
-                      .showSnackBar(const SnackBar(
-                          content: Text('Belum ada notifikasi baru.'))),
+                Container(
+                  decoration: BoxDecoration(
+                    color: gelap ? _kartuGelap : _kartuTerang,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                        color: _hijau.withValues(alpha: 0.25)),
+                  ),
+                  child: IconButton(
+                    icon: const Icon(Icons.notifications_none_rounded),
+                    tooltip: 'Pengaturan pengingat',
+                    onPressed: bukaPengaturan,
+                  ),
                 ),
               ],
             ),
@@ -2381,28 +2649,16 @@ class Beranda extends StatelessWidget {
           const SizedBox(height: 14),
           Muncul(
             indeks: 1,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                IconButton(
-                    icon: const Icon(Icons.chevron_left),
-                    onPressed: () => geserBulan(-1)),
-                AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 300),
-                  child: Text(labelBulan(bulan),
-                      key: ValueKey(labelBulan(bulan)),
-                      style: const TextStyle(fontWeight: FontWeight.bold)),
-                ),
-                IconButton(
-                    icon: const Icon(Icons.chevron_right),
-                    onPressed: () => geserBulan(1)),
-              ],
+            child: _ChipBulan(
+              bulan: bulan,
+              gelap: gelap,
+              onTap: () => _bukaPemilihBulan(context),
             ),
           ),
+          const SizedBox(height: 14),
           Muncul(
             indeks: 2,
             child: Container(
-              padding: const EdgeInsets.all(20),
               decoration: BoxDecoration(
                 gradient: _gradienHijau,
                 borderRadius: BorderRadius.circular(24),
@@ -2413,8 +2669,64 @@ class Beranda extends StatelessWidget {
                       offset: const Offset(0, 10)),
                 ],
               ),
-              child: Column(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(24),
+                child: Stack(
                 children: [
+                  Positioned(
+                    right: -34,
+                    top: -42,
+                    child: Container(
+                      width: 118,
+                      height: 118,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Colors.white.withValues(alpha: 0.10),
+                      ),
+                    ),
+                  ),
+                  Positioned(
+                    right: 28,
+                    bottom: -54,
+                    child: Container(
+                      width: 92,
+                      height: 92,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Colors.white.withValues(alpha: 0.07),
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Column(
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.calendar_month_rounded,
+                                color: Colors.white, size: 14),
+                            const SizedBox(width: 5),
+                            Text(labelBulan(bulan),
+                                style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
                   Row(
                     children: [
                       Expanded(
@@ -2503,6 +2815,10 @@ class Beranda extends StatelessWidget {
                     ),
                   ],
                 ],
+                    ),
+                  ),
+                ],
+                ),
               ),
             ),
           ),
@@ -2592,6 +2908,18 @@ class Beranda extends StatelessWidget {
     );
   }
 
+
+  Future<void> _bukaPemilihBulan(BuildContext context) async {
+    final terpilih = await showModalBottomSheet<DateTime>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _LembarPemilihBulan(bulanAwal: bulan),
+    );
+    if (terpilih != null) pilihBulan(terpilih);
+  }
+
   Widget _ringkasKartu(String label, int nilai, IconData ikon) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2614,6 +2942,336 @@ class Beranda extends StatelessWidget {
       ],
     );
   }
+}
+
+
+/// Chip kalender di beranda: ketuk untuk memilih bulan, tanpa panah geser.
+class _ChipBulan extends StatelessWidget {
+  const _ChipBulan({
+    required this.bulan,
+    required this.gelap,
+    required this.onTap,
+  });
+  final DateTime bulan;
+  final bool gelap;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final sekarang = DateTime.now();
+    final bulanIni =
+        bulan.year == sekarang.year && bulan.month == sekarang.month;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(999),
+        child: Ink(
+          padding: const EdgeInsets.fromLTRB(8, 8, 14, 8),
+          decoration: BoxDecoration(
+            color: gelap ? _kartuGelap : Colors.white,
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(color: _hijau.withValues(alpha: 0.35)),
+            boxShadow: [
+              BoxShadow(
+                color: _hijau.withValues(alpha: gelap ? 0.12 : 0.16),
+                blurRadius: 16,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: const BoxDecoration(
+                  gradient: _gradienHijau,
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(Icons.calendar_month_rounded,
+                    color: Colors.white, size: 22),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 280),
+                      transitionBuilder: (child, anim) => FadeTransition(
+                        opacity: anim,
+                        child: SlideTransition(
+                          position: Tween(
+                                  begin: const Offset(0, 0.25),
+                                  end: Offset.zero)
+                              .animate(anim),
+                          child: child,
+                        ),
+                      ),
+                      child: Text(
+                        labelBulan(bulan),
+                        key: ValueKey(labelBulan(bulan)),
+                        style: const TextStyle(
+                            fontSize: 16, fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    Text(
+                      bulanIni
+                          ? 'Bulan ini • ketuk untuk ganti bulan'
+                          : 'Ketuk untuk pilih bulan lain',
+                      style: const TextStyle(
+                          color: Color(0xFF7A8A80), fontSize: 11.5),
+                    ),
+                  ],
+                ),
+              ),
+              if (bulanIni)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: _hijau.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: const Text('SEKARANG',
+                      style: TextStyle(
+                          color: _hijauGelap,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 0.6)),
+                ),
+              const SizedBox(width: 6),
+              const Icon(Icons.expand_more_rounded, color: _hijau),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Bottom sheet grid 12 bulan + pemilih tahun + tombol Bulan Ini.
+class _LembarPemilihBulan extends StatefulWidget {
+  const _LembarPemilihBulan({required this.bulanAwal});
+  final DateTime bulanAwal;
+  @override
+  State<_LembarPemilihBulan> createState() => _LembarPemilihBulanState();
+}
+
+class _LembarPemilihBulanState extends State<_LembarPemilihBulan> {
+  late int _tahun = widget.bulanAwal.year;
+  static const _singkat = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+    'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final gelap = Theme.of(context).brightness == Brightness.dark;
+    final sekarang = DateTime.now();
+    return SafeArea(
+      top: false,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 20),
+        decoration: BoxDecoration(
+          color: gelap ? _latarGelap : _latarTerang,
+          borderRadius: BorderRadius.circular(28),
+          border: Border.all(color: _hijau.withValues(alpha: 0.22)),
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 44,
+                  height: 44,
+                  decoration: const BoxDecoration(
+                    gradient: _gradienHijau,
+                    shape: BoxShape.circle,
+                  ),
+                  child: const Icon(Icons.calendar_month_rounded,
+                      color: Colors.white),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Pilih Bulan',
+                          style: TextStyle(
+                              fontSize: 19, fontWeight: FontWeight.w800)),
+                      Text('Langsung ketuk bulannya, tanpa geser-geser',
+                          style: TextStyle(
+                              color: Color(0xFF7A8A80), fontSize: 12)),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+            const SizedBox(height: 18),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                _TombolTahun(
+                  ikon: Icons.remove_rounded,
+                  gelap: gelap,
+                  onTap: () => setState(() => _tahun--),
+                ),
+                const SizedBox(width: 18),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 220),
+                  child: Text('$_tahun',
+                      key: ValueKey(_tahun),
+                      style: const TextStyle(
+                          fontSize: 22, fontWeight: FontWeight.w900)),
+                ),
+                const SizedBox(width: 18),
+                _TombolTahun(
+                  ikon: Icons.add_rounded,
+                  gelap: gelap,
+                  onTap: () => setState(() => _tahun++),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: 12,
+              gridDelegate:
+                  const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 3,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 1.55,
+              ),
+              itemBuilder: (_, i) {
+                final bulanKe = i + 1;
+                final terpilih = widget.bulanAwal.year == _tahun &&
+                    widget.bulanAwal.month == bulanKe;
+                final ini = sekarang.year == _tahun &&
+                    sekarang.month == bulanKe;
+                return TweenAnimationBuilder<double>(
+                  tween: Tween(begin: 0, end: 1),
+                  duration: Duration(milliseconds: 240 + i * 28),
+                  curve: Curves.easeOutBack,
+                  builder: (_, v, child) => Opacity(
+                    opacity: v.clamp(0.0, 1.0),
+                    child: Transform.scale(
+                        scale: 0.82 + 0.18 * v, child: child),
+                  ),
+                  child: Material(
+                    color: Colors.transparent,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(18),
+                      onTap: () => Navigator.pop(
+                          context, DateTime(_tahun, bulanKe)),
+                      child: Ink(
+                        decoration: BoxDecoration(
+                          gradient: terpilih ? _gradienHijau : null,
+                          color: terpilih
+                              ? null
+                              : (gelap ? _kartuGelap : Colors.white),
+                          borderRadius: BorderRadius.circular(18),
+                          border: Border.all(
+                            color: ini && !terpilih
+                                ? _hijau
+                                : _hijau.withValues(alpha: 0.18),
+                            width: ini && !terpilih ? 1.8 : 1,
+                          ),
+                          boxShadow: terpilih
+                              ? [
+                                  BoxShadow(
+                                    color:
+                                        _hijau.withValues(alpha: 0.35),
+                                    blurRadius: 12,
+                                    offset: const Offset(0, 5),
+                                  )
+                                ]
+                              : null,
+                        ),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Text(_singkat[i],
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w800,
+                                  color: terpilih ? Colors.white : null,
+                                )),
+                            const SizedBox(height: 2),
+                            Text(
+                              ini ? 'Bulan ini' : _namaBulan[i],
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: terpilih
+                                    ? Colors.white70
+                                    : const Color(0xFF7A8A80),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(
+                  context, DateTime(sekarang.year, sekarang.month)),
+              icon: const Icon(Icons.today_rounded),
+              label: Text(
+                  'Bulan Ini — ${_namaBulan[sekarang.month - 1]} ${sekarang.year}'),
+              style: FilledButton.styleFrom(
+                backgroundColor: _hijau,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(vertical: 15),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16)),
+              ),
+            ),
+          ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TombolTahun extends StatelessWidget {
+  const _TombolTahun({
+    required this.ikon,
+    required this.gelap,
+    required this.onTap,
+  });
+  final IconData ikon;
+  final bool gelap;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => Material(
+        color: gelap ? _kartuGelap : Colors.white,
+        shape: CircleBorder(
+            side: BorderSide(color: _hijau.withValues(alpha: 0.3))),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+              width: 42, height: 42, child: Icon(ikon, color: _hijau)),
+        ),
+      );
 }
 
 class _Legenda extends StatelessWidget {
@@ -3399,6 +4057,10 @@ class Pengaturan extends StatelessWidget {
     required this.ubahGelap,
     required this.notifikasi,
     required this.ubahNotifikasi,
+    required this.jamPengingat,
+    required this.ubahJamPengingat,
+    required this.notifAnggaran,
+    required this.ubahNotifAnggaran,
     required this.anggaran,
     required this.ubahAnggaran,
     required this.data,
@@ -3410,9 +4072,13 @@ class Pengaturan extends StatelessWidget {
   final bool gelap;
   final ValueChanged<bool> ubahGelap;
   final bool notifikasi;
-  final ValueChanged<bool> ubahNotifikasi;
+  final Future<void> Function(bool) ubahNotifikasi;
+  final TimeOfDay jamPengingat;
+  final Future<void> Function(TimeOfDay) ubahJamPengingat;
+  final bool notifAnggaran;
+  final Future<void> Function(bool) ubahNotifAnggaran;
   final int anggaran;
-  final ValueChanged<int> ubahAnggaran;
+  final Future<void> Function(int) ubahAnggaran;
   final List<Transaksi> data;
   final VoidCallback keluar;
   final Uint8List? fotoProfil;
@@ -3501,11 +4167,66 @@ class Pengaturan extends StatelessWidget {
                   SwitchListTile(
                     secondary: const Icon(Icons.notifications,
                         color: Color(0xFFF39A18)),
-                    title: const Text('Notifikasi'),
+                    title: const Text('Pengingat Harian'),
+                    subtitle: Text(notifikasi
+                        ? 'Setiap hari ${jamPengingat.format(context)} '
+                            '— catat pengeluaran'
+                        : 'Mati'),
                     value: notifikasi,
                     activeThumbColor: _hijau,
-                    onChanged: ubahNotifikasi,
+                    onChanged: (v) => ubahNotifikasi(v),
                   ),
+                  if (notifikasi) ...[
+                    ListTile(
+                      leading: const Icon(Icons.schedule,
+                          color: Color(0xFFF39A18)),
+                      title: const Text('Jam Pengingat'),
+                      subtitle: Text(jamPengingat.format(context)),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () async {
+                        final dipilih = await showTimePicker(
+                          context: context,
+                          initialTime: jamPengingat,
+                          helpText: 'Jam pengingat harian',
+                        );
+                        if (dipilih != null) {
+                          await ubahJamPengingat(dipilih);
+                        }
+                      },
+                    ),
+                    SwitchListTile(
+                      secondary: const Icon(Icons.warning_amber,
+                          color: Color(0xFFE9B91E)),
+                      title: const Text('Peringatan Anggaran'),
+                      subtitle: const Text(
+                          'Ingatkan pukul 08.00 bila anggaran '
+                          'bulan ini sudah 80% terpakai'),
+                      value: notifAnggaran,
+                      activeThumbColor: _hijau,
+                      onChanged: (v) => ubahNotifAnggaran(v),
+                    ),
+                    ListTile(
+                      leading: const Icon(Icons.notifications_active,
+                          color: _hijau),
+                      title: const Text('Tes Notifikasi'),
+                      subtitle: const Text(
+                          'Kirim notifikasi contoh sekarang'),
+                      onTap: () async {
+                        final ok = await Pengingat.tes();
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context)
+                              .showSnackBar(SnackBar(
+                                  content: Text(ok
+                                      ? 'Notifikasi tes terkirim, '
+                                          'cek bilah notifikasi HP.'
+                                      : 'Izin notifikasi ditolak. '
+                                          'Aktifkan di Pengaturan HP > '
+                                          'Aplikasi > Green Wallet > '
+                                          'Notifikasi.')));
+                        }
+                      },
+                    ),
+                  ],
                   const Divider(height: 1, indent: 56),
                   ListTile(
                     leading: const Icon(Icons.description,
@@ -3827,9 +4548,13 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlg) => AlertDialog(
+          insetPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
           title: Text(lama == null ? 'Tambah Pocket' : 'Edit Pocket'),
-          content: SingleChildScrollView(
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
+          content: SizedBox(
+            width: double.maxFinite,
+            height: (MediaQuery.sizeOf(ctx).height * 0.72).clamp(420, 620),
+            child: Column(children: [
               TextField(
                 controller: nama,
                 maxLength: 40,
@@ -3850,18 +4575,21 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                   ),
                 ),
               const SizedBox(height: 14),
+              // Pratinjau sama seperti ubin kategori halaman awal:
+              // lingkaran pastel besar + ikon solid besar.
               Row(children: [
-                Container(
-                  width: 54,
-                  height: 54,
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 250),
+                  width: 72,
+                  height: 72,
                   decoration: BoxDecoration(
                       color: pasangan.latar, shape: BoxShape.circle),
                   child: Icon(
                       pilihanIkonPocket[ikon] ?? Icons.more_horiz,
                       color: pasangan.ikon,
-                      size: 28),
+                      size: 40),
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -3871,6 +4599,7 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                               ? 'Pocket baru'
                               : nama.text.trim(),
                           style: const TextStyle(
+                              fontSize: 17,
                               fontWeight: FontWeight.bold)),
                       const Text(
                           'Ikon & latar otomatis berpasangan',
@@ -3879,75 +4608,116 @@ class _TambahTransaksiState extends State<TambahTransaksi> {
                   ),
                 ),
               ]),
-              const SizedBox(height: 12),
-              Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Ikon',
-                      style: Theme.of(ctx).textTheme.titleSmall)),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: pilihanIkonPocket.entries
-                    .map((e) => ChoiceChip(
-                          label: Icon(e.value,
-                              size: 20, color: pasangan.ikon),
-                          backgroundColor: pasangan.latar,
-                          selectedColor: pasangan.latar,
-                          showCheckmark: false,
-                          side: BorderSide(
-                              color: ikon == e.key
-                                  ? _hijau
-                                  : Colors.transparent,
-                              width: 2),
-                          selected: ikon == e.key,
-                          onSelected: (_) => setDlg(() {
-                            ikon = e.key;
-                            ikonManual = true;
-                          }),
-                        ))
-                    .toList(),
-              ),
-              const SizedBox(height: 12),
-              Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Warna',
-                      style: Theme.of(ctx).textTheme.titleSmall)),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: palet
-                    .map((pasanganPilihan) => GestureDetector(
-                          onTap: () =>
-                              setDlg(() => pasangan = pasanganPilihan),
-                          child: Container(
-                            width: 42,
-                            height: 42,
-                            decoration: BoxDecoration(
-                              color: pasanganPilihan.latar,
-                              shape: BoxShape.circle,
-                              border: Border.all(
-                                  color:
-                                      pasangan.ikon == pasanganPilihan.ikon
+              const SizedBox(height: 16),
+              Expanded(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('Ikon',
+                          style: Theme.of(ctx).textTheme.titleSmall),
+                      const SizedBox(height: 10),
+                      // Grid sama gaya halaman awal Tambah Transaksi:
+                      // lingkaran 64 + ikon 34, bukan chip lebar
+                      // berikon kecil. Grid tidak scroll sendiri;
+                      // yang scroll seluruh area ini.
+                      GridView.builder(
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        gridDelegate:
+                            const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 4,
+                          mainAxisSpacing: 14,
+                          crossAxisSpacing: 10,
+                          childAspectRatio: 0.92,
+                        ),
+                        itemCount: pilihanIkonPocket.length,
+                        itemBuilder: (_, i) {
+                          final e =
+                              pilihanIkonPocket.entries.elementAt(i);
+                          final aktif = ikon == e.key;
+                          return GestureDetector(
+                            onTap: () => setDlg(() {
+                              ikon = e.key;
+                              ikonManual = true;
+                            }),
+                            child: AnimatedScale(
+                              scale: aktif ? 1.08 : 1.0,
+                              duration:
+                                  const Duration(milliseconds: 220),
+                              curve: Curves.easeOutBack,
+                              child: Center(
+                                child: AnimatedContainer(
+                                  duration: const Duration(
+                                      milliseconds: 250),
+                                  width: 64,
+                                  height: 64,
+                                  decoration: BoxDecoration(
+                                    color: pasangan.latar,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: aktif
                                           ? _hijau
                                           : Colors.transparent,
-                                  width: 3),
-                            ),
-                            child: pasangan.ikon == pasanganPilihan.ikon
-                                ? Icon(Icons.check,
-                                    color: pasanganPilihan.ikon, size: 22)
-                                : Center(
-                                    child: Container(
-                                      width: 16,
-                                      height: 16,
-                                      decoration: BoxDecoration(
-                                        color: pasanganPilihan.ikon,
-                                        shape: BoxShape.circle,
-                                      ),
+                                      width: 2.6,
                                     ),
                                   ),
-                          ),
-                        ))
-                    .toList(),
+                                  child: Icon(e.value,
+                                      color: pasangan.ikon, size: 34),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 16),
+                      Text('Warna',
+                          style: Theme.of(ctx).textTheme.titleSmall),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        children: palet
+                            .map((pasanganPilihan) => GestureDetector(
+                                  onTap: () => setDlg(
+                                      () => pasangan = pasanganPilihan),
+                                  child: Container(
+                                    width: 50,
+                                    height: 50,
+                                    decoration: BoxDecoration(
+                                      color: pasanganPilihan.latar,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                          color: pasangan.ikon ==
+                                                  pasanganPilihan.ikon
+                                              ? _hijau
+                                              : Colors.transparent,
+                                          width: 3),
+                                    ),
+                                    child: pasangan.ikon ==
+                                            pasanganPilihan.ikon
+                                        ? Icon(Icons.check,
+                                            color: pasanganPilihan.ikon,
+                                            size: 26)
+                                        : Center(
+                                            child: Container(
+                                              width: 20,
+                                              height: 20,
+                                              decoration: BoxDecoration(
+                                                color:
+                                                    pasanganPilihan.ikon,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                          ),
+                                  ),
+                                ))
+                            .toList(),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                  ),
+                ),
               ),
             ]),
           ),
