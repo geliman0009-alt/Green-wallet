@@ -124,7 +124,11 @@ jobs:
           paket = re.search(r"(?m)^package\s+([\w.]+)", teks_main).group(1)
           folder = main.parent
 
-          layanan = """package PAKET
+          # Raw string (r) WAJIB: regex Kotlin di bawah harus
+          # tertulis \\b dan \\s di file .kt. Tanpa r, Python
+          # mengubahnya jadi \b/\s dan Kotlin menolak \s
+          # (Unsupported escape sequence).
+          layanan = r"""package PAKET
 
           import android.app.Notification
           import android.content.Context
